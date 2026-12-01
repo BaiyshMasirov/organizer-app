@@ -29,14 +29,14 @@ public sealed class CreateModel(FinanceDbContext db, ActiveCompany active) : Pag
 
     public async Task<IActionResult> OnGetAsync()
     {
-        if (!await IsAaAsync()) return NotFound();
+        if (!await LoanService.IsAvailableAsync(db, active.RequiredId)) return NotFound();
         await LoadAsync();
         return Page();
     }
 
     public async Task<IActionResult> OnPostAsync()
     {
-        if (!await IsAaAsync()) return NotFound();
+        if (!await LoanService.IsAvailableAsync(db, active.RequiredId)) return NotFound();
         if (ModelState.IsValid)
         {
             try
@@ -45,7 +45,7 @@ public sealed class CreateModel(FinanceDbContext db, ActiveCompany active) : Pag
                     Input.TypeCode, Input.Amount, Input.OccurredAt, Input.DueAt, Input.Note);
                 TempData["Message"] = Input.TypeCode == LoanService.ReceivedTypeCode
                     ? "Получение займа сохранено и зачислено на баланс"
-                    : "Возврат займа сохранён и списан с баланса";
+                    : "Выдача займа сохранена и списана с баланса";
                 return LocalRedirect(ReturnTarget);
             }
             catch (ArgumentException ex) { ModelState.AddModelError(string.Empty, ex.Message); }
@@ -62,6 +62,4 @@ public sealed class CreateModel(FinanceDbContext db, ActiveCompany active) : Pag
             .Where(x => x.CompanyId == active.RequiredId && x.IsActive).OrderBy(x => x.Name).ThenBy(x => x.Currency).ToListAsync();
     }
 
-    private Task<bool> IsAaAsync() => db.Companies.AsNoTracking().AnyAsync(x =>
-        x.Id == active.RequiredId && x.Kind == CompanyKind.LiquidityProvider);
 }

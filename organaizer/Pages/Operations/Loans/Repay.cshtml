@@ -1,0 +1,151 @@
+@page "{id:guid}"
+@model organaizer.Pages.Operations.Loans.RepayModel
+@using organaizer.Domain
+@using organaizer.Infrastructure
+@{
+    ViewData["Title"] = "Возврат займа";
+    var loan = Model.Loan;
+    var currency = loan.BuyCurrency;
+    var returnUrl = (Request.Path + Request.QueryString).ToString();
+    var canCreate = await Permissions.HasAsync(User, AppPermissions.Operations.Create);
+    var canEdit = await Permissions.HasAsync(User, AppPermissions.Operations.Edit);
+}
+
+<div class="d-flex justify-content-between align-items-start mb-4">
+    <div>
+        <h1 class="mb-1">Займ №@loan.OperationNumber</h1>
+        <div class="text-secondary">@(Model.IsIncoming ? "Выданный" : "Полученный") · @loan.Counterparty?.Name · @loan.OccurredAt.ToString("dd.MM.yyyy")</div>
+    </div>
+    <a href="@Model.ReturnTarget" class="btn btn-light">К списку займов</a>
+</div>
+@if (TempData["Message"] is string message)
+{
+    <div class="alert alert-success">@message</div>
+}
+@if (TempData["OperationError"] is string error)
+{
+    <div class="alert alert-danger">@error</div>
+}
+@if (!ViewData.ModelState.IsValid)
+{
+    <div asp-validation-summary="All" class="alert alert-danger"></div>
+}
+
+<div class="card card-body mb-4">
+    <div class="row g-3">
+        <div class="col-md-4"><div class="text-secondary">Сумма займа</div><strong>@LoanService.CashAmount(loan).ToString("#,0.00######") @currency</strong></div>
+        <div class="col-md-4"><div class="text-secondary">Остаток основного долга</div><strong>@Model.Outstanding.ToString("#,0.00######") @currency</strong></div>
+        <div class="col-md-4"><div class="text-secondary">Состояние</div><strong>@(Model.Outstanding > 0 ? "Открыт" : "Погашен")</strong></div>
+    </div>
+</div>
+
+@if (Model.Outstanding > 0 && canCreate)
+{
+    <form method="post" class="card mb-4">
+        <input asp-for="ReturnUrl" type="hidden" />
+        <input asp-for="Input.PaymentId" type="hidden" />
+        <div class="card-header"><h2 class="card-title">Возврат займа</h2></div>
+        <div class="card-body">
+            <div class="row g-3">
+                <div class="col-md-7">
+                    <label asp-for="Input.AccountId" class="form-label">@(Model.IsIncoming ? "Счёт зачисления" : "Счёт списания")</label>
+                    <select asp-for="Input.AccountId" class="form-select" required>
+                        <option value="">Выберите счёт</option>
+                        @foreach (var account in Model.Accounts)
+                        {
+                            <option value="@account.Id" data-currency="@account.Currency">@TransferService.Label(account) · @account.Currency</option>
+                        }
+                    </select>
+                    <div class="form-hint">Валюта платежа определяется выбранным счётом.</div>
+                </div>
+                <div class="col-md-5">
+                    <label asp-for="Input.Date" class="form-label">Дата платежа</label>
+                    <input asp-for="Input.Date" type="date" class="form-control" required />
+                </div>
+                <div class="col-md-4">
+                    <label asp-for="Input.Principal" class="form-label">Тело займа в валюте платежа</label>
+                    <input asp-for="Input.Principal" type="number" min="0.00000001" step="0.00000001" inputmode="decimal" class="form-control" required />
+                </div>
+                <div class="col-md-4">
+                    <label asp-for="Input.Interest" class="form-label">Проценты в валюте платежа</label>
+                    <input asp-for="Input.Interest" type="number" min="0" step="0.00000001" inputmode="decimal" class="form-control" required />
+                </div>
+                <div class="col-md-4" id="converted-principal" data-loan-currency="@currency">
+                    <label asp-for="Input.ConvertedPrincipal" class="form-label">Погашено основного долга в @currency</label>
+                    <input asp-for="Input.ConvertedPrincipal" type="number" min="0.00000001" step="0.00000001" inputmode="decimal" class="form-control" />
+                    <div class="form-hint">Заполните по согласованным условиям, если валюта платежа отличается.</div>
+                </div>
+                <div class="col-12">
+                    <label asp-for="Input.Note" class="form-label">Комментарий</label>
+                    <input asp-for="Input.Note" class="form-control" maxlength="500" />
+                </div>
+            </div>
+        </div>
+        <div class="card-footer"><button class="btn btn-primary" type="submit">Сохранить возврат</button></div>
+    </form>
+}
+
+@if (canEdit && Model.UnlinkedRepayments.Count > 0)
+{
+    <form method="post" asp-page-handler="LinkExisting" class="card card-body mb-4">
+        <input name="ReturnUrl" value="@Model.ReturnUrl" type="hidden" />
+        <label for="existingPaymentId" class="form-label">Привязать ранее записанный возврат</label>
+        <div class="d-flex flex-wrap gap-2">
+            <select id="existingPaymentId" name="existingPaymentId" class="form-select w-auto" required>
+                <option value="">Выберите платёж</option>
+                @foreach (var payment in Model.UnlinkedRepayments)
+                {
+                    <option value="@payment.Id">№@payment.OperationNumber · @payment.OccurredAt.ToString("dd.MM.yyyy") · @payment.SellAmount.ToString("#,0.00######") @currency</option>
+                }
+            </select>
+            <button class="btn btn-outline-primary" type="submit">Привязать</button>
+        </div>
+    </form>
+}
+
+<div class="card">
+    <div class="card-header"><h2 class="card-title">История возвратов</h2></div>
+    <div class="table-responsive">
+        <table class="table table-vcenter mb-0">
+            <thead><tr><th>№ / дата</th><th>Счёт</th><th class="text-end">Сумма платежа</th><th class="text-end">Тело в валюте платежа</th><th class="text-end">Проценты</th><th class="text-end">Погашено в валюте займа</th><th>Комментарий</th><th>Статус</th></tr></thead>
+            <tbody>
+            @foreach (var payment in Model.Payments)
+            {
+                <tr>
+                    <td class="text-nowrap"><a asp-page="/Operations/Details" asp-route-id="@payment.Id" asp-route-returnUrl="@returnUrl">№@payment.OperationNumber</a><br />@payment.OccurredAt.ToString("dd.MM.yyyy")</td>
+                    <td>@(payment.SourceAccount ?? payment.DestinationAccount)</td>
+                    <td class="text-end text-nowrap">@LoanService.CashAmount(payment).ToString("#,0.00######") @payment.BuyCurrency</td>
+                    <td class="text-end text-nowrap">@((LoanService.CashAmount(payment) - payment.LoanInterestAmount).ToString("#,0.00######")) @payment.BuyCurrency</td>
+                    <td class="text-end text-nowrap">@payment.LoanInterestAmount.ToString("#,0.00######") @payment.BuyCurrency</td>
+                    <td class="text-end text-nowrap">@payment.LoanPrincipalRepaid.ToString("#,0.00######") @currency</td>
+                    <td>@payment.Note</td>
+                    <td>@(payment.Status == OperationStatus.Cancelled ? "Отменён" : "Учтён")</td>
+                </tr>
+            }
+            @if (Model.Payments.Count == 0)
+            {
+                <tr><td colspan="8" class="empty-state">Возвратов пока нет</td></tr>
+            }
+            </tbody>
+        </table>
+    </div>
+</div>
+
+@section Scripts {
+    <script>
+        const repaymentAccount = document.getElementById('Input_AccountId');
+        const convertedPrincipal = document.getElementById('converted-principal');
+        if (repaymentAccount && convertedPrincipal) {
+            const field = document.getElementById('Input_ConvertedPrincipal');
+            function updatePrincipalField() {
+                const currency = repaymentAccount.selectedOptions[0]?.dataset.currency;
+                const needsConversion = Boolean(currency && currency !== convertedPrincipal.dataset.loanCurrency);
+                convertedPrincipal.hidden = !needsConversion;
+                field.disabled = !needsConversion;
+                field.required = needsConversion;
+            }
+            repaymentAccount.addEventListener('change', updatePrincipalField);
+            updatePrincipalField();
+        }
+    </script>
+}

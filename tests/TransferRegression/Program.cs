@@ -106,18 +106,26 @@ var loanService=new LoanService(db);
 var loanReportBefore=await new MonthlyReportHandler(db).Handle(new(other.Id,from,to),default);
 var receipt1=await loanService.CreateAsync(other.Id,lender.Id,foreign.Id,LoanService.ReceivedTypeCode,1000m,date,new DateTime(2026,12,31),"Транш 1");
 var receipt2=await loanService.CreateAsync(other.Id,lender.Id,foreign.Id,LoanService.ReceivedTypeCode,500m,date.AddDays(1),null,"Транш 2");
-var repayment=await loanService.CreateAsync(other.Id,lender.Id,foreign.Id,LoanService.RepaidTypeCode,400m,date.AddDays(2),null,"Частичный возврат");
+var repayment = Guid.NewGuid();
+await loanService.RepayAsync(other.Id, receipt1, repayment, foreign.Id, date.AddDays(2), 400m, 0m, null, "Частичный возврат");
+await loanService.RepayAsync(other.Id, receipt1, repayment, foreign.Id, date.AddDays(2), 400m, 0m, null, "Частичный возврат");
 var loanIds=new[]{receipt1,receipt2,repayment};
 Check(await BalanceCalculator.GetAsync(db,foreign.Id)==2100m,"Several A&A loan tranches and a repayment change the bank balance once");
 Check(await db.Settlements.CountAsync(x=>loanIds.Contains(x.OperationId))==3 &&
     await db.Operations.Where(x=>loanIds.Contains(x.Id)).AllAsync(x=>x.Status==OperationStatus.Settled),
     "Every loan movement is an immediately completed one-sided cash fact");
 var loanPage=new organaizer.Pages.Operations.Loans.IndexModel(db,active);
-Check(await loanPage.OnGetAsync() is Microsoft.AspNetCore.Mvc.RazorPages.PageResult && loanPage.Summaries.Count==1,
-    "A&A loan control page loads the creditor balance");
-var loanSummary=loanPage.Summaries.Single();
-Check(loanSummary.Received==1500m && loanSummary.Repaid==400m && loanSummary.Outstanding==1100m,
-    "Loan control aggregates multiple tranches and partial repayments");
+Check(await loanPage.OnGetAsync() is Microsoft.AspNetCore.Mvc.RazorPages.PageResult && loanPage.Loans.Count==2,
+    "A&A shows each loan separately");
+Check(loanPage.Loans.Single(x => x.Loan.Id == receipt1).Outstanding == 600m &&
+    loanPage.Loans.Single(x => x.Loan.Id == receipt2).Outstanding == 500m,
+    "A partial repayment reduces only the selected loan");
+var repaymentPage = new organaizer.Pages.Operations.Loans.RepayModel(db, active);
+Check(await repaymentPage.OnGetAsync(receipt1) is Microsoft.AspNetCore.Mvc.RazorPages.PageResult &&
+    repaymentPage.Payments.Single().Id == repayment && repaymentPage.Outstanding == 600m,
+    "The repayment page shows only the current loan's history");
+await Reject(() => loanService.RepayAsync(other.Id, receipt1, Guid.NewGuid(), foreign.Id, date.AddDays(2),
+    601m, 0m, null, null), "Repayment beyond the principal balance is rejected");
 var loanReportAfter=await new MonthlyReportHandler(db).Handle(new(other.Id,from,to),default);
 Check(loanReportAfter.Profit==loanReportBefore.Profit && loanReportAfter.Expenses==loanReportBefore.Expenses &&
     loanReportAfter.Operations.Sum(x=>x.Count)==loanReportBefore.Operations.Sum(x=>x.Count) &&
@@ -132,6 +140,59 @@ await new ReactivateOperationHandler(db).Handle(new(repayment),default);
 Check(await BalanceCalculator.GetAsync(db,foreign.Id)==2100m &&
     (await db.Operations.SingleAsync(x=>x.Id==repayment)).Status==OperationStatus.Settled,
     "Restoring a loan movement makes it completed immediately and restores its cash effect");
+Check(!await new CancelOperationHandler(db).Handle(new(receipt1), default),
+    "A loan with an active repayment cannot be cancelled");
+
+var rubLoanAccount = Account("Loan RUB", "RUB", 571_000_000m, other.Id);
+var aedLoanAccount = Account("Loan AED", "AED", 0m, other.Id);
+db.AddRange(rubLoanAccount, aedLoanAccount);
+await db.SaveChangesAsync();
+var issued = await loanService.CreateAsync(other.Id, lender.Id, rubLoanAccount.Id, LoanService.IssuedTypeCode,
+    571_000_000m, new(2026, 10, 22), new(2026, 11, 3), null);
+var incoming = Guid.NewGuid();
+await Reject(() => loanService.RepayAsync(other.Id, issued, incoming, aedLoanAccount.Id, new(2026, 11, 3),
+    25_911_250.5m, 185_265.4m, null, null), "A foreign-currency payment requires the principal credited in the loan currency");
+await loanService.RepayAsync(other.Id, issued, incoming, aedLoanAccount.Id, new(2026, 11, 3),
+    25_911_250.5m, 185_265.4m, 571_000_000m, null);
+Check(await BalanceCalculator.GetAsync(db, rubLoanAccount.Id) == 0m &&
+    await BalanceCalculator.GetAsync(db, aedLoanAccount.Id) == 26_096_515.90m &&
+    await db.Settlements.CountAsync(x => x.OperationId == incoming) == 1,
+    "RUB loan issue and AED repayment each record one actual cash movement");
+await repaymentPage.OnGetAsync(issued);
+Check(repaymentPage.IsIncoming && repaymentPage.Outstanding == 0m &&
+    repaymentPage.Payments.Single().LoanInterestAmount == 185_265.4m,
+    "A cross-currency repayment closes the loan and shows the interest in its history");
+var aedHistory = new organaizer.Pages.Balance.HistoryModel(db, active)
+    { AccountId = aedLoanAccount.Id, From = new(2026, 11, 3), To = new(2026, 11, 3) };
+await aedHistory.OnGetAsync();
+Check(aedHistory.Items.Count == 1 && aedHistory.PeriodSummaries.Single().Income == 26_096_515.90m,
+    "The AED account history records the total payment on the actual date");
+var reportWithIssuedLoan = await new MonthlyReportHandler(db).Handle(new(other.Id, from, to.AddDays(5)), default);
+Check(reportWithIssuedLoan.Operations.All(x => !OperationTypes.IsLoan(x.TypeCode)),
+    "Loan issue and cross-currency repayment are outside trading turnover");
+await loanPage.OnGetAsync();
+Check(loanPage.Loans.All(x => x.Loan.Id != issued), "Fully repaid loans leave the open list");
+loanPage.State = "all";
+await loanPage.OnGetAsync();
+Check(loanPage.Loans.Single(x => x.Loan.Id == issued).Outstanding == 0m, "A closed loan remains accessible");
+
+var legacy = new TradeOperation
+{
+    Id = Guid.NewGuid(), CompanyId = other.Id, CounterpartyId = lender.Id, TypeCode = LoanService.RepaidTypeCode,
+    Status = OperationStatus.Settled, OccurredAt = from.AddDays(15), SellCurrency = "USD", BuyCurrency = "USD", SellAmount = 200m
+};
+db.Add(legacy);
+db.Add(new Settlement { Id = Guid.NewGuid(), OperationId = legacy.Id, AccountId = foreign.Id,
+    OccurredAt = legacy.OccurredAt, Amount = -200m, Currency = "USD" });
+await db.SaveChangesAsync();
+var balanceBeforeLink = await BalanceCalculator.GetAsync(db, foreign.Id);
+await repaymentPage.OnGetAsync(receipt2);
+Check(repaymentPage.UnlinkedRepayments.Single().Id == legacy.Id, "A compatible historical payment is offered for linking");
+await loanService.LinkExistingRepaymentAsync(other.Id, receipt2, legacy.Id);
+await repaymentPage.OnGetAsync(receipt2);
+Check(repaymentPage.Payments.Single().Id == legacy.Id && repaymentPage.Outstanding == 300m &&
+    await BalanceCalculator.GetAsync(db, foreign.Id) == balanceBeforeLink,
+    "Linking a historical payment changes the outstanding debt without posting cash again");
 
 sealed class TestSession : ISession
 {

@@ -919,6 +919,17 @@ namespace organaizer.Infrastructure.Migrations
                         .HasMaxLength(300)
                         .HasColumnType("character varying(300)");
 
+                    b.Property<Guid?>("LoanId")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("LoanInterestAmount")
+                        .HasPrecision(24, 8)
+                        .HasColumnType("numeric(24,8)");
+
+                    b.Property<decimal>("LoanPrincipalRepaid")
+                        .HasPrecision(24, 8)
+                        .HasColumnType("numeric(24,8)");
+
                     b.Property<string>("Note")
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
@@ -958,6 +969,8 @@ namespace organaizer.Infrastructure.Migrations
 
                     b.HasIndex("ImportKey")
                         .IsUnique();
+
+                    b.HasIndex("LoanId");
 
                     b.HasIndex("OperationNumber")
                         .IsUnique();
@@ -1143,6 +1156,11 @@ namespace organaizer.Infrastructure.Migrations
                     b.HasOne("organaizer.Domain.Counterparty", "Counterparty")
                         .WithMany()
                         .HasForeignKey("CounterpartyId");
+
+                    b.HasOne("organaizer.Domain.TradeOperation", null)
+                        .WithMany()
+                        .HasForeignKey("LoanId")
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.Navigation("Counterparty");
                 });

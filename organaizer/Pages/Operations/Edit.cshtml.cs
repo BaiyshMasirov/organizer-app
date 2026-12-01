@@ -89,7 +89,7 @@ public sealed class EditModel(Dispatcher dispatcher, FinanceDbContext db, Active
     public async Task<IActionResult> OnPostAsync()
     {
         if(await db.Operations.AnyAsync(x=>x.Id==Input.Id &&
-            (x.TypeCode==TransferService.TypeCode || x.TypeCode==LoanService.ReceivedTypeCode || x.TypeCode==LoanService.RepaidTypeCode))) return BadRequest();
+            (x.TypeCode == TransferService.TypeCode || OperationTypes.LoanCodes.Contains(x.TypeCode)))) return BadRequest();
         Input.CompanyId = active.RequiredId;
         ModelState.Remove("Input.CompanyId");
         var companyKind = await db.Companies.AsNoTracking().Where(x => x.Id == active.RequiredId).Select(x => (CompanyKind?)x.Kind).SingleOrDefaultAsync();

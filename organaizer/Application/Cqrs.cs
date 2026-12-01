@@ -27,6 +27,7 @@ public sealed class CreateOperationHandler(FinanceDbContext db) : ICommandHandle
     public async Task<Guid> Handle(CreateOperationCommand c, CancellationToken ct)
     {
         if (!OperationTypes.All.ContainsKey(c.TypeCode)) throw new ArgumentException("Неизвестный тип операции");
+        if (OperationTypes.IsLoan(c.TypeCode)) throw new ArgumentException("Используйте журнал займов.");
         var oneSidedIncome = OperationTypes.IsOneSidedIncome(c.TypeCode);
         if ((!oneSidedIncome && (c.SellAmount <= 0 || c.BuyAmount <= 0)) ||
             (oneSidedIncome && (c.SellAmount != 0 || c.BuyAmount <= 0)))
@@ -54,6 +55,7 @@ public sealed class UpdateOperationHandler(FinanceDbContext db) : ICommandHandle
     public async Task<bool> Handle(UpdateOperationCommand c, CancellationToken ct)
     {
         if (!OperationTypes.All.ContainsKey(c.TypeCode)) throw new ArgumentException("Неизвестный тип операции");
+        if (OperationTypes.IsLoan(c.TypeCode)) throw new ArgumentException("Используйте журнал займов.");
         var oneSidedIncome = OperationTypes.IsOneSidedIncome(c.TypeCode);
         if ((!oneSidedIncome && (c.SellAmount <= 0 || c.BuyAmount <= 0)) ||
             (oneSidedIncome && (c.SellAmount != 0 || c.BuyAmount <= 0)))
@@ -127,8 +129,12 @@ public sealed class CancelOperationHandler(FinanceDbContext db) : ICommandHandle
 {
     public async Task<bool> Handle(CancelOperationCommand c, CancellationToken ct)
     {
-        var operation=await db.Operations.SingleOrDefaultAsync(x=>x.Id==c.Id,ct);
-        if(operation is null || operation.TypeCode==TransferService.TypeCode)return false;
+        var movement = await db.Operations.Where(x => x.Id == c.Id)
+            .Select(x => new { x.CompanyId, x.TypeCode }).SingleOrDefaultAsync(ct);
+        if (movement is null || movement.TypeCode == TransferService.TypeCode) return false;
+        if (OperationTypes.IsLoan(movement.TypeCode))
+            return await new LoanService(db).SetCancelledAsync(movement.CompanyId, c.Id, true, ct);
+        var operation = await db.Operations.SingleAsync(x => x.Id == c.Id, ct);
         operation.Status=OperationStatus.Cancelled;
         await db.SaveChangesAsync(ct);
         return true;
@@ -140,9 +146,13 @@ public sealed class ReactivateOperationHandler(FinanceDbContext db) : ICommandHa
 {
     public async Task<bool> Handle(ReactivateOperationCommand c, CancellationToken ct)
     {
-        var operation=await db.Operations.SingleOrDefaultAsync(x=>x.Id==c.Id,ct);
-        if(operation is null || operation.TypeCode==TransferService.TypeCode || operation.Status!=OperationStatus.Cancelled)return false;
-        operation.Status=OperationTypes.IsLoan(operation.TypeCode) ? OperationStatus.Settled : OperationStatus.Open;
+        var movement = await db.Operations.Where(x => x.Id == c.Id)
+            .Select(x => new { x.CompanyId, x.TypeCode, x.Status }).SingleOrDefaultAsync(ct);
+        if (movement is null || movement.TypeCode == TransferService.TypeCode || movement.Status != OperationStatus.Cancelled) return false;
+        if (OperationTypes.IsLoan(movement.TypeCode))
+            return await new LoanService(db).SetCancelledAsync(movement.CompanyId, c.Id, false, ct);
+        var operation = await db.Operations.SingleAsync(x => x.Id == c.Id, ct);
+        operation.Status=OperationStatus.Open;
         await db.SaveChangesAsync(ct);
         return true;
     }
@@ -154,7 +164,8 @@ public sealed class CompleteOperationHandler(FinanceDbContext db) : ICommandHand
     public async Task<bool> Handle(CompleteOperationCommand c, CancellationToken ct)
     {
         var operation = await db.Operations.SingleOrDefaultAsync(x => x.Id == c.Id, ct);
-        if (operation is null || operation.TypeCode==TransferService.TypeCode || operation.Status == OperationStatus.Cancelled) return false;
+        if (operation is null || operation.TypeCode==TransferService.TypeCode ||
+            OperationTypes.IsLoan(operation.TypeCode) || operation.Status == OperationStatus.Cancelled) return false;
         operation.Status = OperationStatus.Settled;
         await db.SaveChangesAsync(ct);
         return true;
@@ -170,6 +181,7 @@ public sealed class AddSettlementHandler(FinanceDbContext db) : ICommandHandler<
     {
         var op = await db.Operations.Include(x => x.Settlements).SingleAsync(x => x.Id == c.OperationId, ct);
         if(op.TypeCode==TransferService.TypeCode) throw new ArgumentException("К переводу нельзя добавить расчёт по сделке.");
+        if (OperationTypes.IsLoan(op.TypeCode)) throw new ArgumentException("Используйте возврат в карточке займа.");
         var account = await db.Accounts.SingleAsync(x => x.Id == c.AccountId, ct);
         if (account.CompanyId != op.CompanyId) throw new ArgumentException("Счет не принадлежит компании операции");
         if (!account.Currency.Equals(c.Currency, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Валюта счета не совпадает с валютой платежа");
@@ -193,7 +205,7 @@ public sealed class DashboardHandler(FinanceDbContext db) : IQueryHandler<Dashbo
     public async Task<DashboardDto> Handle(DashboardQuery q, CancellationToken ct)
     {
         var ops = db.Operations.AsNoTracking().Where(x => x.TypeCode != TransferService.TypeCode &&
-            x.TypeCode != LoanService.ReceivedTypeCode && x.TypeCode != LoanService.RepaidTypeCode &&
+            !OperationTypes.LoanCodes.Contains(x.TypeCode) &&
             x.OccurredAt >= q.From && x.OccurredAt < q.To && x.Status != OperationStatus.Cancelled);
         var expenses = db.Expenses.AsNoTracking().Where(x => x.OccurredAt >= q.From && x.OccurredAt < q.To);
         var accounts = db.Accounts.AsNoTracking().AsQueryable();

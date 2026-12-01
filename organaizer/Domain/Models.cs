@@ -70,6 +70,9 @@ public sealed class TradeOperation
 {
     public Guid Id { get; set; }
     public long OperationNumber { get; set; }
+    public Guid? LoanId { get; set; }
+    public decimal LoanPrincipalRepaid { get; set; }
+    public decimal LoanInterestAmount { get; set; }
     public Guid CompanyId { get; set; }
     public Guid? CounterpartyId { get; set; }
     public Counterparty? Counterparty { get; set; }
@@ -232,7 +235,8 @@ public static class OperationTypes
         ["SELL_RUB_RUB"]="Продажа RUB/RUB",
         ["CREDIT_USDT"]="Кредит USDT/USDT", ["LIQUIDITY_USDT"]="Ликвидность USDT/USDT",
         ["SELL_USD_AED"]="Конвертация (продажа) USD/AED", ["BUY_USD_AED"]="Конвертация (покупка) USD/AED",
-        ["LOAN_RECEIVED"]="Получение займа", ["LOAN_REPAID"]="Возврат займа",
+        ["LOAN_RECEIVED"]="Получение займа", ["LOAN_ISSUED"]="Выдача займа",
+        ["LOAN_REPAID"]="Возврат полученного займа", ["LOAN_REPAYMENT_RECEIVED"]="Возврат выданного займа",
         ["OTHER_INCOME_COMMISSION"]="Прочий приход (Комиссия)"
     };
     public static (string Sell, string Buy) Pair(string code) => code switch
@@ -248,7 +252,8 @@ public static class OperationTypes
         _ => ("USDT","USDT")
     };
     public static bool IsOneSidedIncome(string code) => code == "OTHER_INCOME_COMMISSION";
-    public static bool IsLoan(string code) => code is "LOAN_RECEIVED" or "LOAN_REPAID";
+    public static readonly string[] LoanCodes = ["LOAN_RECEIVED", "LOAN_ISSUED", "LOAN_REPAID", "LOAN_REPAYMENT_RECEIVED"];
+    public static bool IsLoan(string code) => LoanCodes.Contains(code);
     public static bool IsBalanceOnly(string code) => IsLoan(code);
     public static string PairLabel(string code){var p=Pair(code);return $"{p.Sell}/{p.Buy}";}
 

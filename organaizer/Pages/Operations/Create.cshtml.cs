@@ -53,6 +53,8 @@ public sealed class CreateModel(Dispatcher dispatcher, FinanceDbContext db, Acti
             .SingleOrDefaultAsync(x => x.Id == copyFrom && x.CompanyId == active.RequiredId);
         if (source is null) return NotFound();
         if(source.TypeCode==TransferService.TypeCode) return RedirectToPage("/Operations/Transfers/Create",new { copyFrom=source.Id, returnUrl=ReturnUrl });
+        if (OperationTypes.IsLoan(source.TypeCode))
+            return RedirectToPage("/Operations/Loans/Index");
         var sellSettlement = source.Settlements.Where(x => x.Amount < 0).OrderBy(x => x.OccurredAt).FirstOrDefault();
         var buySettlement = source.Settlements.Where(x => x.Amount > 0).OrderBy(x => x.OccurredAt).FirstOrDefault();
         Input = new InputModel

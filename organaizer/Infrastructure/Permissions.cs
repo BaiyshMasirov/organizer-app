@@ -106,6 +106,9 @@ public sealed class PermissionMiddleware(RequestDelegate next)
         if (path.StartsWith("/orientexchangerates")) return context.Request.Method == "POST" ? AppPermissions.OrientRates.Edit : AppPermissions.OrientRates.View;
         if (path.StartsWith("/operations"))
         {
+            if (path.StartsWith("/operations/loans/repay") && context.Request.Method == "POST")
+                return string.Equals(context.Request.Query["handler"], "LinkExisting", StringComparison.OrdinalIgnoreCase)
+                    ? AppPermissions.Operations.Edit : AppPermissions.Operations.Create;
             if (path.Contains("/create")) return AppPermissions.Operations.Create;
             if (path.Contains("/edit") || context.Request.Method == "POST") return AppPermissions.Operations.Edit;
             return AppPermissions.Operations.View;

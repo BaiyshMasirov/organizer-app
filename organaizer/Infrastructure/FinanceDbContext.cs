@@ -51,6 +51,7 @@ public sealed class FinanceDbContext(DbContextOptions<FinanceDbContext> options,
         b.Entity<Settlement>().HasIndex(x => new { x.AccountId, x.OccurredAt });
         b.Entity<TradeOperation>().HasIndex(x => new { x.CompanyId, x.OccurredAt });
         b.Entity<TradeOperation>().HasIndex(x => x.OperationNumber).IsUnique();
+        b.Entity<TradeOperation>().HasOne<TradeOperation>().WithMany().HasForeignKey(x => x.LoanId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<TradeOperation>().Property(x => x.OperationNumber)
             .HasDefaultValueSql("nextval('\"OperationNumberSequence\"')")
             .ValueGeneratedOnAdd();

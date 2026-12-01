@@ -39,7 +39,11 @@ public sealed class DetailsModel(FinanceDbContext db, Dispatcher dispatcher) : P
     {
         if (await db.Operations.AnyAsync(x => x.Id == id && x.TypeCode == TransferService.TypeCode))
             return RedirectToPage("/Operations/Transfers/Details", new { id, returnUrl = ReturnUrl });
-        await dispatcher.Send(new CancelOperationCommand(id));
+        if (!await dispatcher.Send(new CancelOperationCommand(id)))
+        {
+            TempData["OperationError"] = "Не удалось отменить операцию. Если по займу есть действующие возвраты, сначала отмените их.";
+            return RedirectToPage(new { id, returnUrl = ReturnUrl });
+        }
         return LocalRedirect(ReturnTarget);
     }
 
@@ -47,7 +51,8 @@ public sealed class DetailsModel(FinanceDbContext db, Dispatcher dispatcher) : P
     {
         if (await db.Operations.AnyAsync(x => x.Id == id && x.TypeCode == TransferService.TypeCode))
             return RedirectToPage("/Operations/Transfers/Details", new { id, returnUrl = ReturnUrl });
-        await dispatcher.Send(new ReactivateOperationCommand(id));
+        if (!await dispatcher.Send(new ReactivateOperationCommand(id)))
+            TempData["OperationError"] = "Не удалось восстановить операцию. Проверьте состояние займа и остаток долга.";
         return RedirectToPage(new { id, returnUrl = ReturnUrl });
     }
 }
