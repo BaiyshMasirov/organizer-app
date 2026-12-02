@@ -41,13 +41,24 @@
 
 @if (Model.Outstanding > 0 && canCreate)
 {
-    <form method="post" class="card mb-4">
+    <form method="post" asp-antiforgery="true" class="card mb-4" id="loan-repayment-form"
+          data-loan-currency="@currency" data-preview-url="@Url.Page("Repay", "Preview", new { id = loan.Id })">
         <input asp-for="ReturnUrl" type="hidden" />
         <input asp-for="Input.PaymentId" type="hidden" />
         <div class="card-header"><h2 class="card-title">Возврат займа</h2></div>
         <div class="card-body">
             <div class="row g-3">
-                <div class="col-md-7">
+                <div class="col-md-3">
+                    <label asp-for="Input.PaymentCurrency" class="form-label">Валюта платежа</label>
+                    <select asp-for="Input.PaymentCurrency" class="form-select" required>
+                        <option value="">Выберите валюту</option>
+                        @foreach (var paymentCurrency in Model.PaymentCurrencies)
+                        {
+                            <option value="@paymentCurrency">@paymentCurrency</option>
+                        }
+                    </select>
+                </div>
+                <div class="col-md-6">
                     <label asp-for="Input.AccountId" class="form-label">@(Model.IsIncoming ? "Счёт зачисления" : "Счёт списания")</label>
                     <select asp-for="Input.AccountId" class="form-select" required>
                         <option value="">Выберите счёт</option>
@@ -56,9 +67,8 @@
                             <option value="@account.Id" data-currency="@account.Currency">@TransferService.Label(account) · @account.Currency</option>
                         }
                     </select>
-                    <div class="form-hint">Валюта платежа определяется выбранным счётом.</div>
                 </div>
-                <div class="col-md-5">
+                <div class="col-md-3">
                     <label asp-for="Input.Date" class="form-label">Дата платежа</label>
                     <input asp-for="Input.Date" type="date" class="form-control" required />
                 </div>
@@ -70,15 +80,22 @@
                     <label asp-for="Input.Interest" class="form-label">Проценты в валюте платежа</label>
                     <input asp-for="Input.Interest" type="number" min="0" step="0.00000001" inputmode="decimal" class="form-control" required />
                 </div>
-                <div class="col-md-4" id="converted-principal" data-loan-currency="@currency">
-                    <label asp-for="Input.ConvertedPrincipal" class="form-label">Погашено основного долга в @currency</label>
-                    <input asp-for="Input.ConvertedPrincipal" type="number" min="0.00000001" step="0.00000001" inputmode="decimal" class="form-control" />
-                    <div class="form-hint">Заполните по согласованным условиям, если валюта платежа отличается.</div>
+                <div class="col-md-4" id="repayment-rate">
+                    <label asp-for="Input.ExchangeRate" class="form-label">Согласованный курс</label>
+                    <input asp-for="Input.ExchangeRate" type="number" min="0.000000000000001" step="any" inputmode="decimal" class="form-control" />
+                    <div class="form-hint" id="repayment-rate-unit"></div>
                 </div>
                 <div class="col-12">
                     <label asp-for="Input.Note" class="form-label">Комментарий</label>
                     <input asp-for="Input.Note" class="form-control" maxlength="500" />
                 </div>
+            </div>
+            <div class="border-top mt-4 pt-3" aria-live="polite">
+                <div class="row g-2">
+                    <div class="col-md-6"><span class="text-secondary">Погашение основного долга</span><br /><strong id="repayment-principal">—</strong> @currency</div>
+                    <div class="col-md-6"><span class="text-secondary">Итого с процентами</span><br /><strong id="repayment-total">—</strong> @currency</div>
+                </div>
+                <div class="text-danger mt-2" id="repayment-preview-message" hidden></div>
             </div>
         </div>
         <div class="card-footer"><button class="btn btn-primary" type="submit">Сохранить возврат</button></div>
@@ -107,7 +124,7 @@
     <div class="card-header"><h2 class="card-title">История возвратов</h2></div>
     <div class="table-responsive">
         <table class="table table-vcenter mb-0">
-            <thead><tr><th>№ / дата</th><th>Счёт</th><th class="text-end">Сумма платежа</th><th class="text-end">Тело в валюте платежа</th><th class="text-end">Проценты</th><th class="text-end">Погашено в валюте займа</th><th>Комментарий</th><th>Статус</th></tr></thead>
+            <thead><tr><th>№ / дата</th><th>Счёт</th><th class="text-end">Сумма платежа</th><th class="text-end">Тело в валюте платежа</th><th class="text-end">Проценты</th><th class="text-end">Курс</th><th class="text-end">Погашено в валюте займа</th><th>Комментарий</th><th>Статус</th></tr></thead>
             <tbody>
             @foreach (var payment in Model.Payments)
             {
@@ -117,6 +134,16 @@
                     <td class="text-end text-nowrap">@LoanService.CashAmount(payment).ToString("#,0.00######") @payment.BuyCurrency</td>
                     <td class="text-end text-nowrap">@((LoanService.CashAmount(payment) - payment.LoanInterestAmount).ToString("#,0.00######")) @payment.BuyCurrency</td>
                     <td class="text-end text-nowrap">@payment.LoanInterestAmount.ToString("#,0.00######") @payment.BuyCurrency</td>
+                    <td class="text-end text-nowrap">
+                        @if (payment.BuyCurrency != currency && payment.ExchangeRate is decimal rate)
+                        {
+                            <span>@rate.ToString("0.###############")</span><br /><small>@currency за 1 @payment.BuyCurrency</small>
+                        }
+                        else
+                        {
+                            <span>—</span>
+                        }
+                    </td>
                     <td class="text-end text-nowrap">@payment.LoanPrincipalRepaid.ToString("#,0.00######") @currency</td>
                     <td>@payment.Note</td>
                     <td>@(payment.Status == OperationStatus.Cancelled ? "Отменён" : "Учтён")</td>
@@ -124,7 +151,7 @@
             }
             @if (Model.Payments.Count == 0)
             {
-                <tr><td colspan="8" class="empty-state">Возвратов пока нет</td></tr>
+                <tr><td colspan="9" class="empty-state">Возвратов пока нет</td></tr>
             }
             </tbody>
         </table>
@@ -132,20 +159,5 @@
 </div>
 
 @section Scripts {
-    <script>
-        const repaymentAccount = document.getElementById('Input_AccountId');
-        const convertedPrincipal = document.getElementById('converted-principal');
-        if (repaymentAccount && convertedPrincipal) {
-            const field = document.getElementById('Input_ConvertedPrincipal');
-            function updatePrincipalField() {
-                const currency = repaymentAccount.selectedOptions[0]?.dataset.currency;
-                const needsConversion = Boolean(currency && currency !== convertedPrincipal.dataset.loanCurrency);
-                convertedPrincipal.hidden = !needsConversion;
-                field.disabled = !needsConversion;
-                field.required = needsConversion;
-            }
-            repaymentAccount.addEventListener('change', updatePrincipalField);
-            updatePrincipalField();
-        }
-    </script>
+    <script src="~/js/loan-repayment.js" asp-append-version="true"></script>
 }

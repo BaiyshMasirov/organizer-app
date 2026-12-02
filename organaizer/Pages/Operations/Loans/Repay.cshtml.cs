@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Globalization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.EntityFrameworkCore;
@@ -16,6 +17,7 @@ public sealed class RepayModel(FinanceDbContext db, ActiveCompany active) : Page
     public List<TradeOperation> Payments { get; private set; } = [];
     public List<TradeOperation> UnlinkedRepayments { get; private set; } = [];
     public List<MoneyAccount> Accounts { get; private set; } = [];
+    public IEnumerable<string> PaymentCurrencies => Accounts.Select(x => x.Currency).Distinct().OrderBy(x => x);
     public bool IsIncoming => Loan.TypeCode == LoanService.IssuedTypeCode;
     public decimal Outstanding => LoanService.CashAmount(Loan) -
         Payments.Where(x => x.Status == OperationStatus.Settled).Sum(x => x.LoanPrincipalRepaid);
@@ -24,16 +26,22 @@ public sealed class RepayModel(FinanceDbContext db, ActiveCompany active) : Page
     {
         public Guid PaymentId { get; set; } = Guid.NewGuid();
         public Guid AccountId { get; set; }
+        public string? PaymentCurrency { get; set; }
         public DateTime Date { get; set; } = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(5)).Date;
         [Range(typeof(decimal), "0.00000001", "9999999999999999.99999999")]
         public decimal Principal { get; set; }
         [Range(typeof(decimal), "0", "9999999999999999.99999999")]
         public decimal Interest { get; set; }
-        public decimal? ConvertedPrincipal { get; set; }
+        public decimal? ExchangeRate { get; set; }
         [MaxLength(500)] public string? Note { get; set; }
     }
 
-    public async Task<IActionResult> OnGetAsync(Guid id) => await LoadAsync(id) ? Page() : NotFound();
+    public async Task<IActionResult> OnGetAsync(Guid id)
+    {
+        if (!await LoadAsync(id)) return NotFound();
+        if (PaymentCurrencies.Contains(Loan.BuyCurrency)) Input.PaymentCurrency = Loan.BuyCurrency;
+        return Page();
+    }
 
     public async Task<IActionResult> OnPostAsync(Guid id, CancellationToken ct)
     {
@@ -42,13 +50,32 @@ public sealed class RepayModel(FinanceDbContext db, ActiveCompany active) : Page
             try
             {
                 await new LoanService(db).RepayAsync(active.RequiredId, id, Input.PaymentId, Input.AccountId,
-                    Input.Date, Input.Principal, Input.Interest, Input.ConvertedPrincipal, Input.Note, ct);
+                    Input.Date, Input.PaymentCurrency ?? "", Input.Principal, Input.Interest, Input.ExchangeRate, Input.Note, ct);
                 TempData["Message"] = "Возврат сохранён.";
                 return RedirectToPage(new { id, returnUrl = ReturnUrl });
             }
             catch (ArgumentException ex) { ModelState.AddModelError(string.Empty, ex.Message); }
         }
         return await LoadAsync(id) ? Page() : NotFound();
+    }
+
+    public async Task<IActionResult> OnPostPreviewAsync(Guid id, CancellationToken ct)
+    {
+        if (!ModelState.IsValid || string.IsNullOrWhiteSpace(Input.PaymentCurrency))
+            return BadRequest(new { error = "Проверьте валюту платежа, суммы и курс." });
+        try
+        {
+            var quote = await new LoanService(db).PreviewRepaymentAsync(active.RequiredId, id, Input.PaymentCurrency,
+                Input.Principal, Input.Interest, Input.ExchangeRate, ct);
+            var culture = CultureInfo.GetCultureInfo("ru-RU");
+            return new JsonResult(new
+            {
+                principal = quote.Principal.ToString("#,0.00######", culture),
+                total = quote.Total.ToString("#,0.00######", culture),
+                quote.ExceedsOutstanding
+            });
+        }
+        catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
     }
 
     public async Task<IActionResult> OnPostLinkExistingAsync(Guid id, Guid existingPaymentId, CancellationToken ct)

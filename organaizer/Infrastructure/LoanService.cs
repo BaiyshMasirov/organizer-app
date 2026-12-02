@@ -11,6 +11,7 @@ public sealed class LoanService(FinanceDbContext db)
     public const string IssuedTypeCode = "LOAN_ISSUED";
     public const string RepaidTypeCode = "LOAN_REPAID";
     public const string RepaymentReceivedTypeCode = "LOAN_REPAYMENT_RECEIVED";
+    private const decimal AmountLimit = 10000000000000000m;
 
     public static bool IsPrincipal(string code) => code is ReceivedTypeCode or IssuedTypeCode;
     public static decimal CashAmount(TradeOperation operation) => operation.BuyAmount + operation.SellAmount;
@@ -39,7 +40,7 @@ public sealed class LoanService(FinanceDbContext db)
     }
 
     public Task RepayAsync(Guid companyId, Guid loanId, Guid paymentId, Guid accountId, DateTime date,
-        decimal paymentPrincipal, decimal interest, decimal? convertedPrincipal, string? note, CancellationToken ct = default) =>
+        string paymentCurrency, decimal paymentPrincipal, decimal interest, decimal? exchangeRate, string? note, CancellationToken ct = default) =>
         ChangeRepaymentAsync(companyId, loanId, async loan =>
         {
             if (paymentId == Guid.Empty) throw new ArgumentException("Обновите форму возврата.");
@@ -47,22 +48,65 @@ public sealed class LoanService(FinanceDbContext db)
                 return;
 
             ValidateMovement(paymentPrincipal, date, note);
-            if (interest < 0 || interest >= 10000000000000000m || decimal.Round(interest, 8) != interest ||
-                paymentPrincipal + interest >= 10000000000000000m)
-                throw new ArgumentException("Проверьте сумму процентов и общую сумму платежа.");
             var account = await GetAccountAsync(companyId, accountId, ct);
-            var principal = account.Currency == loan.BuyCurrency ? paymentPrincipal : convertedPrincipal.GetValueOrDefault();
-            if (principal <= 0 || decimal.Round(principal, 8) != principal)
-                throw new ArgumentException($"Укажите, сколько основного долга погашено в {loan.BuyCurrency}.");
+            if (account.Currency != paymentCurrency)
+                throw new ArgumentException("Выберите счёт в валюте платежа.");
             var at = AtDate(date);
-            await ValidateRepaymentAsync(loan, principal, at, ct);
+            var outstanding = await OutstandingAsync(loan, ct);
+            var amounts = await QuoteAsync(loan.BuyCurrency, paymentCurrency, paymentPrincipal, interest, exchangeRate, outstanding, ct);
+            ValidateRepayment(loan, amounts.Principal, at, outstanding);
             var incoming = loan.TypeCode == IssuedTypeCode;
             var operation = AddMovement(paymentId, companyId, loan.CounterpartyId, account,
                 incoming ? RepaymentReceivedTypeCode : RepaidTypeCode, paymentPrincipal + interest, at, note, incoming);
             operation.LoanId = loanId;
-            operation.LoanPrincipalRepaid = principal;
+            operation.LoanPrincipalRepaid = amounts.Principal;
             operation.LoanInterestAmount = interest;
+            operation.ExchangeRate = paymentCurrency == loan.BuyCurrency ? null : exchangeRate;
         }, ct);
+
+    public async Task<RepaymentQuote> PreviewRepaymentAsync(Guid companyId, Guid loanId, string paymentCurrency,
+        decimal principal, decimal interest, decimal? exchangeRate, CancellationToken ct = default)
+    {
+        var loan = await GetActiveLoanAsync(companyId, loanId, ct);
+        var outstanding = await OutstandingAsync(loan, ct);
+        return await QuoteAsync(loan.BuyCurrency, paymentCurrency, principal, interest, exchangeRate, outstanding, ct);
+    }
+
+    private async Task<RepaymentQuote> QuoteAsync(string loanCurrency, string paymentCurrency, decimal principal,
+        decimal interest, decimal? exchangeRate, decimal outstanding, CancellationToken ct = default)
+    {
+        if (principal <= 0 || principal >= AmountLimit || decimal.Round(principal, 8) != principal ||
+            interest < 0 || interest >= AmountLimit || decimal.Round(interest, 8) != interest || principal + interest >= AmountLimit)
+            throw new ArgumentException("Проверьте суммы основного долга и процентов. Допустимо до 8 знаков после запятой.");
+        if (loanCurrency == paymentCurrency) return new(principal, principal + interest, principal > outstanding);
+        if (exchangeRate is not decimal rate || rate <= 0 || rate >= 1000000000000000m || decimal.Round(rate, 15) != rate)
+            throw new ArgumentException("Укажите положительный курс с точностью до 15 знаков после запятой.");
+
+        var configuredPrecision = await db.Currencies.Where(x => x.Code == loanCurrency)
+            .Select(x => (int?)x.Precision).SingleOrDefaultAsync(ct) ?? 2;
+        var precision = Math.Clamp(configuredPrecision, 0, 8);
+        while (precision < 8 && decimal.Round(outstanding, precision) != outstanding)
+            precision++;
+
+        var convertedPrincipal = ConvertRepayment(principal, rate, precision);
+        if (convertedPrincipal <= 0)
+            throw new ArgumentException($"По указанному курсу сумма погашения округляется до нуля {loanCurrency}.");
+        return new(convertedPrincipal, ConvertRepayment(principal + interest, rate, precision), convertedPrincipal > outstanding);
+    }
+
+    private static decimal ConvertRepayment(decimal amount, decimal rate, int precision)
+    {
+        try
+        {
+            return decimal.Round(amount * rate, precision, MidpointRounding.AwayFromZero);
+        }
+        catch (OverflowException ex)
+        {
+            throw new ArgumentException("Сумма в валюте займа слишком велика. Проверьте курс и сумму платежа.", ex);
+        }
+    }
+
+    public sealed record RepaymentQuote(decimal Principal, decimal Total, bool ExceedsOutstanding);
 
     public Task LinkExistingRepaymentAsync(Guid companyId, Guid loanId, Guid paymentId, CancellationToken ct = default) =>
         ChangeRepaymentAsync(companyId, loanId, async loan =>
@@ -73,7 +117,7 @@ public sealed class LoanService(FinanceDbContext db)
                 x.TypeCode == RepaidTypeCode && x.Status == OperationStatus.Settled && x.LoanId == null &&
                 x.CounterpartyId == loan.CounterpartyId && x.SellCurrency == loan.BuyCurrency, ct)
                 ?? throw new ArgumentException("Платёж уже привязан или не подходит к этому займу.");
-            await ValidateRepaymentAsync(loan, payment.SellAmount, payment.OccurredAt, ct);
+            ValidateRepayment(loan, payment.SellAmount, payment.OccurredAt, await OutstandingAsync(loan, ct));
             payment.LoanId = loan.Id;
             payment.LoanPrincipalRepaid = payment.SellAmount;
         }, ct);
@@ -92,7 +136,7 @@ public sealed class LoanService(FinanceDbContext db)
             if (!cancelled && movement.LoanId is Guid loanId)
             {
                 var loan = await GetActiveLoanAsync(companyId, loanId, ct);
-                await ValidateRepaymentAsync(loan, movement.LoanPrincipalRepaid, movement.OccurredAt, ct);
+                ValidateRepayment(loan, movement.LoanPrincipalRepaid, movement.OccurredAt, await OutstandingAsync(loan, ct));
             }
             movement.Status = cancelled ? OperationStatus.Cancelled : OperationStatus.Settled;
             await db.SaveChangesAsync(ct);
@@ -126,13 +170,18 @@ public sealed class LoanService(FinanceDbContext db)
             x => x.Id == loanId && x.Status == OperationStatus.Settled, ct)
         ?? throw new ArgumentException("Действующий займ не найден.");
 
-    private async Task ValidateRepaymentAsync(TradeOperation loan, decimal principal, DateTimeOffset date, CancellationToken ct)
+    private async Task<decimal> OutstandingAsync(TradeOperation loan, CancellationToken ct)
     {
-        if (date < loan.OccurredAt) throw new ArgumentException("Дата возврата не может быть раньше даты займа.");
         var repaid = await db.Operations.Where(x => x.LoanId == loan.Id && x.Status == OperationStatus.Settled)
             .SumAsync(x => x.LoanPrincipalRepaid, ct);
-        if (principal <= 0 || principal > CashAmount(loan) - repaid)
-            throw new ArgumentException($"Сумма погашения основного долга превышает остаток ({CashAmount(loan) - repaid:N8} {loan.BuyCurrency}).");
+        return CashAmount(loan) - repaid;
+    }
+
+    private static void ValidateRepayment(TradeOperation loan, decimal principal, DateTimeOffset date, decimal outstanding)
+    {
+        if (date < loan.OccurredAt) throw new ArgumentException("Дата возврата не может быть раньше даты займа.");
+        if (principal <= 0 || principal > outstanding)
+            throw new ArgumentException($"Сумма погашения основного долга превышает остаток ({outstanding:N8} {loan.BuyCurrency}).");
     }
 
     private TradeOperation AddMovement(Guid id, Guid companyId, Guid? counterpartyId, MoneyAccount account,
@@ -171,7 +220,7 @@ public sealed class LoanService(FinanceDbContext db)
 
     private static void ValidateMovement(decimal amount, DateTime date, string? note)
     {
-        if (amount <= 0 || amount >= 10000000000000000m || decimal.Round(amount, 8) != amount || date == default)
+        if (amount <= 0 || amount >= AmountLimit || decimal.Round(amount, 8) != amount || date == default)
             throw new ArgumentException("Укажите дату и положительную сумму с точностью до 8 знаков после запятой.");
         if (note?.Length > 500) throw new ArgumentException("Комментарий должен быть не длиннее 500 символов.");
     }

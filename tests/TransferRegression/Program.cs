@@ -107,8 +107,8 @@ var loanReportBefore=await new MonthlyReportHandler(db).Handle(new(other.Id,from
 var receipt1=await loanService.CreateAsync(other.Id,lender.Id,foreign.Id,LoanService.ReceivedTypeCode,1000m,date,new DateTime(2026,12,31),"Транш 1");
 var receipt2=await loanService.CreateAsync(other.Id,lender.Id,foreign.Id,LoanService.ReceivedTypeCode,500m,date.AddDays(1),null,"Транш 2");
 var repayment = Guid.NewGuid();
-await loanService.RepayAsync(other.Id, receipt1, repayment, foreign.Id, date.AddDays(2), 400m, 0m, null, "Частичный возврат");
-await loanService.RepayAsync(other.Id, receipt1, repayment, foreign.Id, date.AddDays(2), 400m, 0m, null, "Частичный возврат");
+await loanService.RepayAsync(other.Id, receipt1, repayment, foreign.Id, date.AddDays(2), "USD", 400m, 0m, null, "Частичный возврат");
+await loanService.RepayAsync(other.Id, receipt1, repayment, foreign.Id, date.AddDays(2), "USD", 400m, 0m, null, "Частичный возврат");
 var loanIds=new[]{receipt1,receipt2,repayment};
 Check(await BalanceCalculator.GetAsync(db,foreign.Id)==2100m,"Several A&A loan tranches and a repayment change the bank balance once");
 Check(await db.Settlements.CountAsync(x=>loanIds.Contains(x.OperationId))==3 &&
@@ -125,7 +125,7 @@ Check(await repaymentPage.OnGetAsync(receipt1) is Microsoft.AspNetCore.Mvc.Razor
     repaymentPage.Payments.Single().Id == repayment && repaymentPage.Outstanding == 600m,
     "The repayment page shows only the current loan's history");
 await Reject(() => loanService.RepayAsync(other.Id, receipt1, Guid.NewGuid(), foreign.Id, date.AddDays(2),
-    601m, 0m, null, null), "Repayment beyond the principal balance is rejected");
+    "USD", 601m, 0m, null, null), "Repayment beyond the principal balance is rejected");
 var loanReportAfter=await new MonthlyReportHandler(db).Handle(new(other.Id,from,to),default);
 Check(loanReportAfter.Profit==loanReportBefore.Profit && loanReportAfter.Expenses==loanReportBefore.Expenses &&
     loanReportAfter.Operations.Sum(x=>x.Count)==loanReportBefore.Operations.Sum(x=>x.Count) &&
@@ -150,18 +150,25 @@ await db.SaveChangesAsync();
 var issued = await loanService.CreateAsync(other.Id, lender.Id, rubLoanAccount.Id, LoanService.IssuedTypeCode,
     571_000_000m, new(2026, 10, 22), new(2026, 11, 3), null);
 var incoming = Guid.NewGuid();
+var repaymentRate = decimal.Round(571_000_000m / 25_911_250.5m, 15);
 await Reject(() => loanService.RepayAsync(other.Id, issued, incoming, aedLoanAccount.Id, new(2026, 11, 3),
-    25_911_250.5m, 185_265.4m, null, null), "A foreign-currency payment requires the principal credited in the loan currency");
+    "AED", 25_911_250.5m, 185_265.4m, null, null), "A foreign-currency payment requires an exchange rate");
+await Reject(() => loanService.RepayAsync(other.Id, issued, incoming, aedLoanAccount.Id, new(2026, 11, 3),
+    "USD", 25_911_250.5m, 185_265.4m, repaymentRate, null), "The account must match the selected payment currency");
+var quote = await loanService.PreviewRepaymentAsync(other.Id, issued, "AED", 25_911_250.5m, 185_265.4m, repaymentRate);
+Check(quote.Principal == 571_000_000m && quote.Total == 575_082_649.09m && !quote.ExceedsOutstanding,
+    "Preview shows converted principal and total with interest, rounded in the loan currency");
 await loanService.RepayAsync(other.Id, issued, incoming, aedLoanAccount.Id, new(2026, 11, 3),
-    25_911_250.5m, 185_265.4m, 571_000_000m, null);
+    "AED", 25_911_250.5m, 185_265.4m, repaymentRate, null);
 Check(await BalanceCalculator.GetAsync(db, rubLoanAccount.Id) == 0m &&
     await BalanceCalculator.GetAsync(db, aedLoanAccount.Id) == 26_096_515.90m &&
     await db.Settlements.CountAsync(x => x.OperationId == incoming) == 1,
     "RUB loan issue and AED repayment each record one actual cash movement");
 await repaymentPage.OnGetAsync(issued);
 Check(repaymentPage.IsIncoming && repaymentPage.Outstanding == 0m &&
-    repaymentPage.Payments.Single().LoanInterestAmount == 185_265.4m,
-    "A cross-currency repayment closes the loan and shows the interest in its history");
+    repaymentPage.Payments.Single().LoanInterestAmount == 185_265.4m &&
+    repaymentPage.Payments.Single().ExchangeRate == repaymentRate,
+    "A cross-currency repayment closes the loan and preserves its interest and rate in history");
 var aedHistory = new organaizer.Pages.Balance.HistoryModel(db, active)
     { AccountId = aedLoanAccount.Id, From = new(2026, 11, 3), To = new(2026, 11, 3) };
 await aedHistory.OnGetAsync();
