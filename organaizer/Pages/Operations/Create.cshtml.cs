@@ -33,6 +33,7 @@ public sealed class CreateModel(Dispatcher dispatcher, FinanceDbContext db, Acti
         [Required] public string TypeCode { get; set; } = "BUY_USDT_USD";
         public DateTime OccurredAt { get; set; } = DateTime.Today;
         public DateTime? DueAt { get; set; }
+        public PaymentDatesInput PaymentDates { get; set; } = new();
         [Required] public string SellCurrency { get; set; } = "USD";
         [Range(typeof(decimal), "0", "9999999999999999")] public decimal SellAmount { get; set; }
         [Required] public string BuyCurrency { get; set; } = "USDT";
@@ -107,10 +108,12 @@ public sealed class CreateModel(Dispatcher dispatcher, FinanceDbContext db, Acti
             Input.SellAmount = 0;
             Input.SellCurrency = Input.BuyCurrency;
             Input.SellAccountId = null;
+            Input.PaymentDates.SellDate = null;
             Input.ExchangeRate = 1m;
             ModelState.Remove("Input.SellAmount");
             ModelState.Remove("Input.SellCurrency");
             ModelState.Remove("Input.SellAccountId");
+            ModelState.Remove("Input.PaymentDates.SellDate");
             ModelState.Remove("Input.ExchangeRate");
             if (!Input.BuyAccountId.HasValue)
                 ModelState.AddModelError("Input.BuyAccountId", "Выберите счёт, на который поступило вознаграждение");
@@ -154,6 +157,12 @@ public sealed class CreateModel(Dispatcher dispatcher, FinanceDbContext db, Acti
             ModelState.AddModelError("Input.SellAccountId", "Счёт списания должен быть в валюте операции");
         if (Input.BuyAccountId.HasValue && (buy is null || buy.Currency != Input.BuyCurrency))
             ModelState.AddModelError("Input.BuyAccountId", "Счёт зачисления должен быть в валюте операции");
+        var dates = Input.PaymentDates;
+        dates.Expanded = dates.SellDate.HasValue || dates.BuyDate.HasValue;
+        if (dates.SellDate.HasValue && sell is null)
+            ModelState.AddModelError("Input.PaymentDates.SellDate", "Выберите счёт списания.");
+        if (dates.BuyDate.HasValue && buy is null)
+            ModelState.AddModelError("Input.PaymentDates.BuyDate", "Выберите счёт зачисления.");
         if (sell is not null && Input.SellAmount > 0)
         {
             var available = await BalanceCalculator.GetAsync(db, sell.Id);
@@ -163,15 +172,18 @@ public sealed class CreateModel(Dispatcher dispatcher, FinanceDbContext db, Acti
         if (!ModelState.IsValid || BalanceError is not null) { await Load(); return Page(); }
 
         var i = Input;
+        var tradeAt = new DateTimeOffset(i.OccurredAt, TimeSpan.Zero);
         await using var tx = await db.Database.BeginTransactionAsync();
         var operationId = await dispatcher.Send(new CreateOperationCommand(active.RequiredId, i.CounterpartyId, i.TypeCode,
-            new DateTimeOffset(i.OccurredAt, TimeSpan.Zero), i.DueAt.HasValue ? new DateTimeOffset(i.DueAt.Value, TimeSpan.Zero) : null,
+            tradeAt, i.DueAt.HasValue ? new DateTimeOffset(i.DueAt.Value, TimeSpan.Zero) : null,
             i.SellCurrency, i.SellAmount, i.BuyCurrency, i.BuyAmount, i.FeeAmount, i.FeeCurrency,
             i.BaseCurrencyProfit, i.ExchangeRate, sell?.Name, buy?.Name, i.Note));
         if (sell is not null && i.SellAmount > 0)
-            await dispatcher.Send(new AddSettlementCommand(operationId, sell.Id, new DateTimeOffset(i.OccurredAt, TimeSpan.Zero), -i.SellAmount, i.SellCurrency, "Списание по операции"));
+            await dispatcher.Send(new AddSettlementCommand(operationId, sell.Id, dates.SellDate is { } sellDate ? TransferService.Instant(sellDate) : tradeAt,
+                -i.SellAmount, i.SellCurrency, "Списание по операции"));
         if (buy is not null)
-            await dispatcher.Send(new AddSettlementCommand(operationId, buy.Id, new DateTimeOffset(i.OccurredAt, TimeSpan.Zero), i.BuyAmount, i.BuyCurrency, "Зачисление по операции"));
+            await dispatcher.Send(new AddSettlementCommand(operationId, buy.Id, dates.BuyDate is { } buyDate ? TransferService.Instant(buyDate) : tradeAt,
+                i.BuyAmount, i.BuyCurrency, "Зачисление по операции"));
         await tx.CommitAsync();
         TempData["Message"] = "Операция сохранена";
         return LocalRedirect(ReturnTarget);

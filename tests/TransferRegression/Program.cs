@@ -1,6 +1,11 @@
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.RazorPages;
+using Microsoft.AspNetCore.Mvc.Routing;
+using Microsoft.AspNetCore.Mvc.ViewFeatures;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using OfficeOpenXml;
 using organaizer.Application;
@@ -9,7 +14,8 @@ using organaizer.Infrastructure;
 
 ExcelPackage.License.SetNonCommercialOrganization("Finance Flow Tests");
 var accessor=new HttpContextAccessor { HttpContext=new DefaultHttpContext { Session=new TestSession() } };
-using var db=new FinanceDbContext(new DbContextOptionsBuilder<FinanceDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options,accessor);
+using var db=new FinanceDbContext(new DbContextOptionsBuilder<FinanceDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString())
+    .ConfigureWarnings(warnings => warnings.Ignore(InMemoryEventId.TransactionIgnoredWarning)).Options,accessor);
 var company=new Company { Id=Guid.NewGuid(),Name="Orient",Kind=CompanyKind.Broker };
 var other=new Company { Id=Guid.NewGuid(),Name="Other",Kind=CompanyKind.LiquidityProvider };
 MoneyAccount Account(string name,string currency,decimal opening,Guid? owner=null) => new() {
@@ -200,6 +206,79 @@ await repaymentPage.OnGetAsync(receipt2);
 Check(repaymentPage.Payments.Single().Id == legacy.Id && repaymentPage.Outstanding == 300m &&
     await BalanceCalculator.GetAsync(db, foreign.Id) == balanceBeforeLink,
     "Linking a historical payment changes the outstanding debt without posting cash again");
+
+var tradeDate = new DateTime(2026, 11, 30);
+var receiptDate = tradeDate.AddDays(1);
+var tradeUsd = Account("Trade USD", "USD", 1000m, other.Id);
+var tradeUsdt = Account("Trade USDT", "USDT", 25m, other.Id);
+db.Accounts.AddRange(tradeUsd, tradeUsdt);
+await db.SaveChangesAsync();
+using var operationServices = new ServiceCollection()
+    .AddSingleton<ICommandHandler<CreateOperationCommand, Guid>>(new CreateOperationHandler(db))
+    .AddSingleton<ICommandHandler<AddSettlementCommand, bool>>(new AddSettlementHandler(db))
+    .AddSingleton<ICommandHandler<UpdateOperationCommand, bool>>(new UpdateOperationHandler(db))
+    .BuildServiceProvider();
+var operationDispatcher = new Dispatcher(operationServices);
+void SetPageContext(PageModel pageModel)
+{
+    var context = accessor.HttpContext!;
+    var action = new CompiledPageActionDescriptor();
+    pageModel.PageContext = new PageContext { HttpContext = context, RouteData = new RouteData(), ActionDescriptor = action };
+    pageModel.Url = new UrlHelper(pageModel.PageContext);
+    pageModel.TempData = new TempDataDictionary(context, new TestTempDataProvider());
+}
+var newTrade = new organaizer.Pages.Operations.CreateModel(operationDispatcher, db, active)
+{
+    Input = new()
+    {
+        OccurredAt = tradeDate, TypeCode = "BUY_USDT_USD", ExchangeRate = 1m,
+        SellAmount = 100m, SellAccountId = tradeUsd.Id, BuyAmount = 100m, BuyAccountId = tradeUsdt.Id,
+        PaymentDates = new() { BuyDate = receiptDate }
+    }
+};
+SetPageContext(newTrade);
+Check(await newTrade.OnPostAsync() is LocalRedirectResult, "A trade can be saved with cash dates in different months");
+var trade = await db.Operations.Include(x => x.Settlements)
+    .SingleAsync(x => x.SourceAccount == tradeUsd.Name && x.DestinationAccount == tradeUsdt.Name);
+var incomingPayment = trade.Settlements.Single(x => x.Amount > 0);
+Check(trade.OccurredAt.Date == tradeDate && trade.Settlements.Single(x => x.Amount < 0).OccurredAt.Date == tradeDate &&
+    incomingPayment.OccurredAt == TransferService.Instant(receiptDate),
+    "The trade and debit stay on November 30, while the credit uses local December 1");
+var november = new organaizer.Pages.Balance.HistoryModel(db, active)
+    { AccountId = tradeUsdt.Id, From = tradeDate, To = tradeDate };
+await november.OnGetAsync();
+var december = new organaizer.Pages.Balance.HistoryModel(db, active)
+    { AccountId = tradeUsdt.Id, From = receiptDate, To = receiptDate };
+await december.OnGetAsync();
+Check(november.Items.Count == 0 && november.PeriodSummaries.Single().Closing == 25m &&
+    december.Items.Count == 1 && december.PeriodSummaries.Single().Opening == 25m &&
+    december.PeriodSummaries.Single().Closing == 125m,
+    "Daily cash balance excludes the December credit from November and includes it on December 1");
+
+var editTrade = new organaizer.Pages.Operations.EditModel(operationDispatcher, db, active) { ShowPaymentDates = true };
+SetPageContext(editTrade);
+Check(await editTrade.OnGetAsync(trade.Id) is PageResult && editTrade.Input.PaymentDates.Expanded &&
+    editTrade.Input.PaymentDates.BuyDate == receiptDate,
+    "Editing shows the credit date in the local calendar");
+incomingPayment.Amount = 75m;
+await db.SaveChangesAsync();
+editTrade.Input.PaymentDates.BuyDate = receiptDate.AddDays(2);
+editTrade.Input.PaymentDates.SellDate = tradeDate.AddDays(-1);
+Check(await editTrade.OnPostAsync() is LocalRedirectResult && trade.OccurredAt.Date == tradeDate &&
+    trade.Settlements.Single(x => x.Amount < 0).OccurredAt == TransferService.Instant(tradeDate.AddDays(-1)) &&
+    incomingPayment.OccurredAt == TransferService.Instant(receiptDate.AddDays(2)) && incomingPayment.Amount == 75m,
+    "Editing the debit and credit dates preserves the trade date and the actual partially paid amount");
+editTrade.Input.PaymentDates.BuyDate = null;
+editTrade.Input.Note = "Only edit the trade note";
+Check(await editTrade.OnPostAsync() is LocalRedirectResult && incomingPayment.OccurredAt == TransferService.Instant(receiptDate.AddDays(2)) &&
+    await db.Settlements.CountAsync(x => x.OperationId == trade.Id) == 2,
+    "An unrelated edit preserves the recorded bank date and creates no duplicate movements");
+
+sealed class TestTempDataProvider : ITempDataProvider
+{
+    public IDictionary<string, object> LoadTempData(HttpContext context) => new Dictionary<string, object>();
+    public void SaveTempData(HttpContext context, IDictionary<string, object> values) { }
+}
 
 sealed class TestSession : ISession
 {

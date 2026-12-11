@@ -13,6 +13,7 @@ public sealed class EditModel(Dispatcher dispatcher, FinanceDbContext db, Active
 {
     [BindProperty] public InputModel Input { get; set; } = new();
     [BindProperty(SupportsGet = true)] public string? ReturnUrl { get; set; }
+    [BindProperty(SupportsGet = true)] public bool ShowPaymentDates { get; set; }
     public string ReturnTarget => Url.IsLocalUrl(ReturnUrl) ? ReturnUrl! : "/Operations";
     public List<SelectListItem> Companies { get; private set; } = [];
     public List<SelectListItem> Counterparties { get; private set; } = [];
@@ -30,6 +31,7 @@ public sealed class EditModel(Dispatcher dispatcher, FinanceDbContext db, Active
         [Required] public string TypeCode { get; set; } = "";
         public DateTime OccurredAt { get; set; }
         public DateTime? DueAt { get; set; }
+        public PaymentDatesInput PaymentDates { get; set; } = new();
         [Required] public string SellCurrency { get; set; } = "";
         [Range(typeof(decimal), "0", "9999999999999999")] public decimal SellAmount { get; set; }
         [Required] public string BuyCurrency { get; set; } = "";
@@ -49,7 +51,7 @@ public sealed class EditModel(Dispatcher dispatcher, FinanceDbContext db, Active
         if (x is null) return NotFound();
         if(x.TypeCode==TransferService.TypeCode) return RedirectToPage("/Operations/Transfers/Edit",new { id, returnUrl=ReturnUrl });
         if(OperationTypes.IsLoan(x.TypeCode)) return RedirectToPage("/Operations/Details",new { id, returnUrl=ReturnUrl });
-        await Load();
+        await Load(x.Settlements);
         Input = new InputModel
         {
             Id=x.Id, CompanyId=x.CompanyId, CounterpartyId=x.CounterpartyId, TypeCode=x.TypeCode,
@@ -64,6 +66,14 @@ public sealed class EditModel(Dispatcher dispatcher, FinanceDbContext db, Active
         };
         Input.SellAccountId ??= FindAccount(x.SourceAccount, x.SellCurrency);
         Input.BuyAccountId ??= FindAccount(x.DestinationAccount, x.BuyCurrency);
+        var dates = Input.PaymentDates;
+        SetPaymentLocks(x);
+        if (!dates.MultipleSellPayments)
+            dates.SellDate = x.Settlements.SingleOrDefault(s => s.Amount < 0)?.OccurredAt.ToOffset(TimeSpan.FromHours(5)).Date;
+        if (!dates.MultipleBuyPayments)
+            dates.BuyDate = x.Settlements.SingleOrDefault(s => s.Amount > 0)?.OccurredAt.ToOffset(TimeSpan.FromHours(5)).Date;
+        dates.Expanded = ShowPaymentDates || (dates.SellDate.HasValue && dates.SellDate != Input.OccurredAt.Date)
+            || (dates.BuyDate.HasValue && dates.BuyDate != Input.OccurredAt.Date);
         return Page();
     }
 
@@ -88,8 +98,9 @@ public sealed class EditModel(Dispatcher dispatcher, FinanceDbContext db, Active
 
     public async Task<IActionResult> OnPostAsync()
     {
-        if(await db.Operations.AnyAsync(x=>x.Id==Input.Id &&
-            (x.TypeCode == TransferService.TypeCode || OperationTypes.LoanCodes.Contains(x.TypeCode)))) return BadRequest();
+        var current = await db.Operations.AsNoTracking().Include(x => x.Settlements).SingleOrDefaultAsync(x => x.Id == Input.Id);
+        if (current is null) return NotFound();
+        if (current.TypeCode == TransferService.TypeCode || OperationTypes.IsLoan(current.TypeCode)) return BadRequest();
         Input.CompanyId = active.RequiredId;
         ModelState.Remove("Input.CompanyId");
         var companyKind = await db.Companies.AsNoTracking().Where(x => x.Id == active.RequiredId).Select(x => (CompanyKind?)x.Kind).SingleOrDefaultAsync();
@@ -99,8 +110,9 @@ public sealed class EditModel(Dispatcher dispatcher, FinanceDbContext db, Active
             Input.SellAmount = 0;
             Input.SellCurrency = Input.BuyCurrency;
             Input.SellAccountId = null;
+            Input.PaymentDates.SellDate = null;
             Input.ExchangeRate = 1m;
-            foreach (var key in new[] { "Input.SellAmount", "Input.SellCurrency", "Input.SellAccountId", "Input.ExchangeRate" }) ModelState.Remove(key);
+            foreach (var key in new[] { "Input.SellAmount", "Input.SellCurrency", "Input.SellAccountId", "Input.ExchangeRate", "Input.PaymentDates.SellDate" }) ModelState.Remove(key);
             if (!Input.BuyAccountId.HasValue) ModelState.AddModelError("Input.BuyAccountId", "Выберите счёт, на который поступило вознаграждение");
         }
         else if (Input.SellAmount <= 0) ModelState.AddModelError("Input.SellAmount", "Сумма должна быть больше нуля");
@@ -132,25 +144,42 @@ public sealed class EditModel(Dispatcher dispatcher, FinanceDbContext db, Active
         var buy = Input.BuyAccountId.HasValue ? accounts.SingleOrDefault(x => x.Id == Input.BuyAccountId) : null;
         if (Input.SellAccountId.HasValue && (sell is null || sell.Currency != Input.SellCurrency)) ModelState.AddModelError("Input.SellAccountId", "Счёт списания должен быть в валюте операции");
         if (Input.BuyAccountId.HasValue && (buy is null || buy.Currency != Input.BuyCurrency)) ModelState.AddModelError("Input.BuyAccountId", "Счёт зачисления должен быть в валюте операции");
-        if (!ModelState.IsValid) { await Load(); return Page(); }
+        var dates = Input.PaymentDates;
+        SetPaymentLocks(current);
+        dates.Expanded = ShowPaymentDates || dates.SellDate.HasValue || dates.BuyDate.HasValue;
+        if (dates.SellDate.HasValue && (dates.MultipleSellPayments || sell is null))
+            ModelState.AddModelError("Input.PaymentDates.SellDate", dates.MultipleSellPayments
+                ? "У операции несколько списаний. У каждого своя дата." : "Выберите счёт списания.");
+        if (dates.BuyDate.HasValue && (dates.MultipleBuyPayments || buy is null))
+            ModelState.AddModelError("Input.PaymentDates.BuyDate", dates.MultipleBuyPayments
+                ? "У операции несколько зачислений. У каждого своя дата." : "Выберите счёт зачисления.");
+        if (!ModelState.IsValid) { await Load(current.Settlements); return Page(); }
 
-        var current = await db.Operations.AsNoTracking().SingleOrDefaultAsync(x => x.Id == Input.Id);
-        if (current is null) return NotFound();
         var i = Input;
         await dispatcher.Send(new UpdateOperationCommand(i.Id, active.RequiredId, i.CounterpartyId, i.TypeCode,
             new DateTimeOffset(i.OccurredAt, TimeSpan.Zero), i.DueAt.HasValue ? new DateTimeOffset(i.DueAt.Value, TimeSpan.Zero) : null,
             i.SellCurrency, i.SellAmount, i.BuyCurrency, i.BuyAmount, i.FeeAmount, i.FeeCurrency,
-            i.BaseCurrencyProfit, i.ExchangeRate, current.Status, sell?.Name, buy?.Name, i.Note));
+            i.BaseCurrencyProfit, i.ExchangeRate, current.Status, sell?.Name, buy?.Name, i.Note,
+            sell?.Id, buy?.Id, dates.SellDate, dates.BuyDate));
         return LocalRedirect(ReturnTarget);
     }
 
-    private async Task Load()
+    private void SetPaymentLocks(TradeOperation operation)
+    {
+        Input.PaymentDates.MultipleSellPayments = operation.Settlements.Count(s => s.Amount < 0) > 1;
+        Input.PaymentDates.MultipleBuyPayments = operation.Settlements.Count(s => s.Amount > 0) > 1;
+    }
+
+    private async Task Load(IEnumerable<Settlement> settlements)
     {
         IsLiquidityProvider = await db.Companies.AsNoTracking().AnyAsync(x => x.Id == active.RequiredId && x.Kind == CompanyKind.LiquidityProvider);
         Companies = await db.Companies.AsNoTracking().Where(x => x.Id == active.RequiredId).Select(x => new SelectListItem(x.Name, x.Id.ToString())).ToListAsync();
         Counterparties = await db.Counterparties.AsNoTracking().Where(x => x.IsActive && x.CompanyId == active.RequiredId).OrderBy(x => x.Name).Select(x => new SelectListItem(x.Name, x.Id.ToString())).ToListAsync();
         Currencies = await db.Currencies.AsNoTracking().Where(x => x.IsActive).OrderBy(x => x.Code).Select(x => new SelectListItem(x.Code + " — " + x.Name, x.Code)).ToListAsync();
-        AccountItems = await db.Accounts.AsNoTracking().Include(x => x.FinancialInstitution).Where(x => x.IsActive && x.CompanyId == active.RequiredId).OrderBy(x => x.Name).ThenBy(x => x.Currency).ToListAsync();
+        var existingAccountIds = settlements.Select(x => x.AccountId).Distinct().ToArray();
+        AccountItems = await db.Accounts.AsNoTracking().Include(x => x.FinancialInstitution)
+            .Where(x => x.CompanyId == active.RequiredId && (x.IsActive || existingAccountIds.Contains(x.Id)))
+            .OrderBy(x => x.Name).ThenBy(x => x.Currency).ToListAsync();
     }
 
     private Guid? FindAccount(string? name, string currency) => AccountItems.FirstOrDefault(x => x.Currency == currency &&

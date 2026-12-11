@@ -48,7 +48,9 @@ public sealed class CreateOperationHandler(FinanceDbContext db) : ICommandHandle
 public sealed record UpdateOperationCommand(Guid Id, Guid CompanyId, Guid? CounterpartyId, string TypeCode,
     DateTimeOffset OccurredAt, DateTimeOffset? DueAt, string SellCurrency, decimal SellAmount,
     string BuyCurrency, decimal BuyAmount, decimal FeeAmount, string FeeCurrency,
-    decimal BaseCurrencyProfit, decimal? ExchangeRate, OperationStatus Status, string? SourceAccount, string? DestinationAccount, string? Note) : ICommand<bool>;
+    decimal BaseCurrencyProfit, decimal? ExchangeRate, OperationStatus Status, string? SourceAccount, string? DestinationAccount, string? Note,
+    Guid? SourceAccountId = null, Guid? DestinationAccountId = null, DateTime? SellPaymentDate = null,
+    DateTime? BuyPaymentDate = null) : ICommand<bool>;
 
 public sealed class UpdateOperationHandler(FinanceDbContext db) : ICommandHandler<UpdateOperationCommand, bool>
 {
@@ -64,6 +66,8 @@ public sealed class UpdateOperationHandler(FinanceDbContext db) : ICommandHandle
         if(op.TypeCode==TransferService.TypeCode) throw new ArgumentException("Используйте редактирование перевода.");
         if(OperationTypes.IsLoan(op.TypeCode)) throw new ArgumentException("Движение займа нельзя превращать в торговую операцию.");
         var settlements = await db.Settlements.Where(x => x.OperationId == c.Id).ToListAsync(ct);
+        var previousSellAmount = -op.SellAmount;
+        var previousBuyAmount = op.BuyAmount;
         op.CompanyId=c.CompanyId; op.CounterpartyId=c.CounterpartyId; op.TypeCode=c.TypeCode;
         op.OccurredAt=c.OccurredAt.ToUniversalTime(); op.DueAt=c.DueAt?.ToUniversalTime();
         op.SellCurrency=c.SellCurrency.ToUpperInvariant(); op.SellAmount=c.SellAmount;
@@ -72,15 +76,15 @@ public sealed class UpdateOperationHandler(FinanceDbContext db) : ICommandHandle
         op.BaseCurrencyProfit=c.BaseCurrencyProfit; op.ExchangeRate=c.ExchangeRate; op.Status=c.Status; op.SourceAccount=c.SourceAccount;
         op.DestinationAccount=c.DestinationAccount; op.Note=c.Note;
 
-        await SyncSettlementAsync(settlements.Where(x => x.Amount < 0).ToList(), c.SourceAccount,
-            c.SellCurrency, -c.SellAmount, "Списание по операции");
-        await SyncSettlementAsync(settlements.Where(x => x.Amount > 0).ToList(), c.DestinationAccount,
-            c.BuyCurrency, c.BuyAmount, "Зачисление по операции");
+        await SyncSettlementAsync(settlements.Where(x => x.Amount < 0).ToList(), c.SourceAccount, c.SourceAccountId,
+            c.SellCurrency, -c.SellAmount, previousSellAmount, "Списание по операции", c.SellPaymentDate);
+        await SyncSettlementAsync(settlements.Where(x => x.Amount > 0).ToList(), c.DestinationAccount, c.DestinationAccountId,
+            c.BuyCurrency, c.BuyAmount, previousBuyAmount, "Зачисление по операции", c.BuyPaymentDate);
         await db.SaveChangesAsync(ct);
         return true;
 
-        async Task SyncSettlementAsync(List<Settlement> direction, string? accountName,
-            string currency, decimal amount, string note)
+        async Task SyncSettlementAsync(List<Settlement> direction, string? accountName, Guid? selectedAccountId,
+            string currency, decimal amount, decimal previousAmount, string note, DateTime? paymentDate)
         {
             // More than one row means a genuine partial settlement. Do not collapse it
             // into a single payment when only the operation header is edited.
@@ -92,8 +96,8 @@ public sealed class UpdateOperationHandler(FinanceDbContext db) : ICommandHandle
                 if (settlement is not null) db.Settlements.Remove(settlement);
                 return;
             }
-            Guid? accountId = settlement?.AccountId;
-            if (!string.IsNullOrWhiteSpace(accountName))
+            var accountId = selectedAccountId ?? settlement?.AccountId;
+            if (!selectedAccountId.HasValue && !string.IsNullOrWhiteSpace(accountName))
             {
                 var resolved = await db.Accounts.AsNoTracking()
                     .Where(x => x.CompanyId == c.CompanyId && x.Currency == currency &&
@@ -109,17 +113,18 @@ public sealed class UpdateOperationHandler(FinanceDbContext db) : ICommandHandle
                 db.Settlements.Add(new Settlement
                 {
                     Id = Guid.NewGuid(), OperationId = c.Id, AccountId = accountId.Value,
-                    OccurredAt = c.OccurredAt.ToUniversalTime(), Amount = amount,
+                    OccurredAt = paymentDate.HasValue ? TransferService.Instant(paymentDate.Value) : c.OccurredAt.ToUniversalTime(),
+                    Amount = amount,
                     Currency = currency.ToUpperInvariant(), Note = note
                 });
                 return;
             }
 
             if (accountId.HasValue) settlement.AccountId = accountId.Value;
-            settlement.OccurredAt = c.OccurredAt.ToUniversalTime();
-            settlement.Amount = amount;
+            if (paymentDate.HasValue && settlement.OccurredAt.ToOffset(TimeSpan.FromHours(5)).Date != paymentDate.Value.Date)
+                settlement.OccurredAt = TransferService.Instant(paymentDate.Value);
+            if (settlement.Amount == previousAmount) settlement.Amount = amount;
             settlement.Currency = currency.ToUpperInvariant();
-            settlement.Note = note;
         }
     }
 }

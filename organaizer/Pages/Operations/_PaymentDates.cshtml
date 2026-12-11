@@ -1,0 +1,31 @@
+@model organaizer.Pages.Operations.PaymentDatesInput
+@{
+    var fieldPrefix = ViewData.TemplateInfo.HtmlFieldPrefix + ".";
+    var hasErrors = ViewData.ModelState.Any(x => x.Key.StartsWith(fieldPrefix, StringComparison.Ordinal) && x.Value?.Errors.Count > 0);
+}
+
+<details class="mt-4 border rounded p-3" id="payment-dates"
+         open="@(Model.Expanded || hasErrors)">
+    <summary class="fw-semibold">Оплата другой датой</summary>
+    <p class="form-hint mt-2 mb-3">Выберите счёт и укажите фактическую дату платежа. Для нового движения пустое поле означает дату сделки.</p>
+    <div class="row g-3">
+        <div class="col-md-6">
+            <label asp-for="SellDate" class="form-label">Дата списания</label>
+            <input asp-for="SellDate" type="date" class="form-control" disabled="@Model.MultipleSellPayments" />
+            @if (Model.MultipleSellPayments)
+            {
+                <div class="form-hint">По этой стороне уже есть несколько списаний со своими датами.</div>
+            }
+            <span asp-validation-for="SellDate" class="text-danger"></span>
+        </div>
+        <div class="col-md-6">
+            <label asp-for="BuyDate" class="form-label">Дата зачисления</label>
+            <input asp-for="BuyDate" type="date" class="form-control" disabled="@Model.MultipleBuyPayments" />
+            @if (Model.MultipleBuyPayments)
+            {
+                <div class="form-hint">По этой стороне уже есть несколько зачислений со своими датами.</div>
+            }
+            <span asp-validation-for="BuyDate" class="text-danger"></span>
+        </div>
+    </div>
+</details>
