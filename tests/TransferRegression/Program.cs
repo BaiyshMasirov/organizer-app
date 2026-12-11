@@ -175,6 +175,12 @@ Check(repaymentPage.IsIncoming && repaymentPage.Outstanding == 0m &&
     repaymentPage.Payments.Single().LoanInterestAmount == 185_265.4m &&
     repaymentPage.Payments.Single().ExchangeRate == repaymentRate,
     "A cross-currency repayment closes the loan and preserves its interest and rate in history");
+Check(!await new CancelOperationHandler(db).Handle(new(incoming), default) &&
+    await BalanceCalculator.GetAsync(db, aedLoanAccount.Id) == 26_096_515.90m,
+    "A fully repaid issued loan blocks cancellation and keeps the cash balance intact");
+var repaymentDetails = new organaizer.Pages.Operations.DetailsModel(db, new Dispatcher(new ServiceCollection().BuildServiceProvider()));
+Check(await repaymentDetails.OnGetAsync(incoming) is PageResult && repaymentDetails.IsRepaymentCancellationLocked,
+    "The repayment details show the cancellation lock");
 var aedHistory = new organaizer.Pages.Balance.HistoryModel(db, active)
     { AccountId = aedLoanAccount.Id, From = new(2026, 11, 3), To = new(2026, 11, 3) };
 await aedHistory.OnGetAsync();
@@ -206,6 +212,15 @@ await repaymentPage.OnGetAsync(receipt2);
 Check(repaymentPage.Payments.Single().Id == legacy.Id && repaymentPage.Outstanding == 300m &&
     await BalanceCalculator.GetAsync(db, foreign.Id) == balanceBeforeLink,
     "Linking a historical payment changes the outstanding debt without posting cash again");
+
+var finalRepayment = Guid.NewGuid();
+await loanService.RepayAsync(other.Id, receipt1, finalRepayment, foreign.Id, date.AddDays(3), "USD", 600m, 0m, null, null);
+var cancelling = new CancelOperationHandler(db);
+Check(!await cancelling.Handle(new(repayment), default) && !await cancelling.Handle(new(finalRepayment), default),
+    "A fully repaid received loan locks both the earlier partial payment and the final payment");
+await page.OnGetAsync(null, null, LoanService.RepaidTypeCode, null, null, null, null);
+Check(page.LockedRepaymentIds.SetEquals([repayment, finalRepayment]),
+    "The operations list distinguishes locked repayments from repayments on open loans");
 
 var tradeDate = new DateTime(2026, 11, 30);
 var receiptDate = tradeDate.AddDays(1);

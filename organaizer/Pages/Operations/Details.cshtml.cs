@@ -13,6 +13,7 @@ public sealed class DetailsModel(FinanceDbContext db, Dispatcher dispatcher) : P
     public string ReturnTarget => Url.IsLocalUrl(ReturnUrl) ? ReturnUrl! : "/Operations";
     public TradeOperation Operation { get; private set; } = null!;
     public Domain.Company Company { get; private set; } = null!;
+    public bool IsRepaymentCancellationLocked { get; private set; }
 
     public async Task<IActionResult> OnGetAsync(Guid id)
     {
@@ -24,6 +25,8 @@ public sealed class DetailsModel(FinanceDbContext db, Dispatcher dispatcher) : P
             return RedirectToPage("/Operations/Transfers/Details", new { id, returnUrl = ReturnUrl });
         Operation = operation;
         Company = await db.Companies.AsNoTracking().SingleAsync(x => x.Id == operation.CompanyId);
+        IsRepaymentCancellationLocked = operation.LoanId.HasValue &&
+            await LoanService.LockedRepayments(db).AnyAsync(x => x.Id == id);
         return Page();
     }
 
@@ -41,7 +44,9 @@ public sealed class DetailsModel(FinanceDbContext db, Dispatcher dispatcher) : P
             return RedirectToPage("/Operations/Transfers/Details", new { id, returnUrl = ReturnUrl });
         if (!await dispatcher.Send(new CancelOperationCommand(id)))
         {
-            TempData["OperationError"] = "Не удалось отменить операцию. Если по займу есть действующие возвраты, сначала отмените их.";
+            TempData["OperationError"] = await LoanService.LockedRepayments(db).AnyAsync(x => x.Id == id)
+                ? LoanService.ClosedLoanCancellationMessage
+                : "Не удалось отменить операцию. Если по займу есть действующие возвраты, сначала отмените их.";
             return RedirectToPage(new { id, returnUrl = ReturnUrl });
         }
         return LocalRedirect(ReturnTarget);

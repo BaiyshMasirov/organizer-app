@@ -11,6 +11,7 @@ public sealed class LoanService(FinanceDbContext db)
     public const string IssuedTypeCode = "LOAN_ISSUED";
     public const string RepaidTypeCode = "LOAN_REPAID";
     public const string RepaymentReceivedTypeCode = "LOAN_REPAYMENT_RECEIVED";
+    public const string ClosedLoanCancellationMessage = "Займ полностью погашен. Отмена возврата недоступна.";
     private const decimal AmountLimit = 10000000000000000m;
 
     public static bool IsPrincipal(string code) => code is ReceivedTypeCode or IssuedTypeCode;
@@ -18,6 +19,14 @@ public sealed class LoanService(FinanceDbContext db)
 
     public static IQueryable<TradeOperation> Loans(FinanceDbContext db, Guid companyId) =>
         db.Operations.Where(x => x.CompanyId == companyId && (x.TypeCode == ReceivedTypeCode || x.TypeCode == IssuedTypeCode));
+
+    public static IQueryable<TradeOperation> LockedRepayments(FinanceDbContext db) =>
+        db.Operations.Where(payment => payment.LoanId.HasValue && payment.Status == OperationStatus.Settled &&
+            db.Operations.Any(loan => loan.Id == payment.LoanId && loan.CompanyId == payment.CompanyId &&
+                loan.Status == OperationStatus.Settled &&
+                (loan.TypeCode == ReceivedTypeCode || loan.TypeCode == IssuedTypeCode) &&
+                db.Operations.Where(x => x.LoanId == loan.Id && x.Status == OperationStatus.Settled)
+                    .Sum(x => x.LoanPrincipalRepaid) >= loan.BuyAmount + loan.SellAmount));
 
     public static Task<bool> IsAvailableAsync(FinanceDbContext db, Guid companyId, CancellationToken ct = default) =>
         db.Companies.AsNoTracking().AnyAsync(x => x.Id == companyId && x.Kind == CompanyKind.LiquidityProvider, ct);
@@ -132,6 +141,9 @@ public sealed class LoanService(FinanceDbContext db)
             if (!cancelled && movement.Status != OperationStatus.Cancelled) return false;
             if (cancelled && IsPrincipal(movement.TypeCode) &&
                 await db.Operations.AnyAsync(x => x.LoanId == id && x.Status == OperationStatus.Settled, ct))
+                return false;
+            if (cancelled && movement.LoanId.HasValue &&
+                await LockedRepayments(db).AnyAsync(x => x.Id == id && x.CompanyId == companyId, ct))
                 return false;
             if (!cancelled && movement.LoanId is Guid loanId)
             {

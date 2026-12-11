@@ -31,6 +31,7 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
     public int TotalPages { get; private set; }
     public int TotalCount { get; private set; }
     public bool ShowLoans { get; private set; }
+    public HashSet<Guid> LockedRepaymentIds { get; private set; } = [];
 
     public async Task OnGetAsync(string? search, Guid? companyId, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1)
     {
@@ -48,6 +49,12 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
             .Skip((PageNumber - 1) * PageSize)
             .Take(PageSize)
             .ToListAsync();
+        var repaymentIds = Items.Where(x => x.LoanId.HasValue && x.Status == OperationStatus.Settled)
+            .Select(x => x.Id).ToArray();
+        LockedRepaymentIds = repaymentIds.Length == 0
+            ? []
+            : (await LoanService.LockedRepayments(db).Where(x => repaymentIds.Contains(x.Id))
+                .Select(x => x.Id).ToListAsync()).ToHashSet();
     }
 
     public async Task<IActionResult> OnGetExportAsync(string? search, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort)
@@ -156,7 +163,9 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
         if (await dispatcher.Send(new CancelOperationCommand(id)))
             TempData["Message"] = "Операция отменена";
         else
-            TempData["OperationError"] = "Не удалось отменить операцию. Если по займу есть действующие возвраты, сначала отмените их.";
+            TempData["OperationError"] = await LoanService.LockedRepayments(db).AnyAsync(x => x.Id == id)
+                ? LoanService.ClosedLoanCancellationMessage
+                : "Не удалось отменить операцию. Если по займу есть действующие возвраты, сначала отмените их.";
         if (Url.IsLocalUrl(returnUrl)) return LocalRedirect(returnUrl);
         return RedirectToPage(new { search, companyId, typeCode, status, from = from?.ToString("yyyy-MM-dd"), to = to?.ToString("yyyy-MM-dd"), sort, pageNumber });
     }
