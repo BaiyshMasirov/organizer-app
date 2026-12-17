@@ -16,7 +16,13 @@
         <h1 class="mb-1">Займ №@loan.OperationNumber</h1>
         <div class="text-secondary">@(Model.IsIncoming ? "Выданный" : "Полученный") · @loan.Counterparty?.Name · @loan.OccurredAt.ToString("dd.MM.yyyy")</div>
     </div>
-    <a href="@Model.ReturnTarget" class="btn btn-light">К списку займов</a>
+    <div class="btn-list">
+        @if (canEdit)
+        {
+            <a asp-page="Edit" asp-route-id="@loan.Id" asp-route-returnUrl="@Model.ReturnUrl" class="btn btn-outline-primary">Редактировать займ</a>
+        }
+        <a href="@Model.ReturnTarget" class="btn btn-light">К списку займов</a>
+    </div>
 </div>
 @if (TempData["Message"] is string message)
 {

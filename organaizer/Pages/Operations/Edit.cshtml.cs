@@ -50,6 +50,8 @@ public sealed class EditModel(Dispatcher dispatcher, FinanceDbContext db, Active
         var x = await db.Operations.AsNoTracking().Include(x => x.Settlements).SingleOrDefaultAsync(x => x.Id == id);
         if (x is null) return NotFound();
         if(x.TypeCode==TransferService.TypeCode) return RedirectToPage("/Operations/Transfers/Edit",new { id, returnUrl=ReturnUrl });
+        if (LoanService.IsPrincipal(x.TypeCode) && x.Status == OperationStatus.Settled)
+            return RedirectToPage("/Operations/Loans/Edit", new { id, returnUrl = ReturnUrl });
         if(OperationTypes.IsLoan(x.TypeCode)) return RedirectToPage("/Operations/Details",new { id, returnUrl=ReturnUrl });
         await Load(x.Settlements);
         Input = new InputModel

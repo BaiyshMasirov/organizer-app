@@ -242,6 +242,44 @@ void SetPageContext(PageModel pageModel)
     pageModel.Url = new UrlHelper(pageModel.PageContext);
     pageModel.TempData = new TempDataDictionary(context, new TestTempDataProvider());
 }
+
+var editLoan = new organaizer.Pages.Operations.Loans.EditModel(db, active);
+SetPageContext(editLoan);
+Check(await editLoan.OnGetAsync(receipt2, default) is PageResult && editLoan.Constraints.Repaid == 200m &&
+    editLoan.Input.AccountId == foreign.Id, "The loan editor loads the original payment and repayments");
+await Reject(() => loanService.UpdateAsync(other.Id, receipt2, lender.Id, foreign.Id, LoanService.ReceivedTypeCode,
+    199m, date, null, null), "Loan principal cannot be reduced below linked repayments");
+await Reject(() => loanService.UpdateAsync(other.Id, receipt2, lender.Id, aedLoanAccount.Id, LoanService.ReceivedTypeCode,
+    600m, date, null, null), "A loan with returns keeps its original currency");
+var balanceBeforeEdit = await BalanceCalculator.GetAsync(db, foreign.Id);
+editLoan.Input.Amount = 600m;
+editLoan.Input.OccurredAt = date;
+Check(await editLoan.OnPostAsync(receipt2, default) is RedirectToPageResult,
+    "The loan edit form saves and returns to the loan card");
+await repaymentPage.OnGetAsync(receipt2);
+Check(repaymentPage.Outstanding == 400m && repaymentPage.Payments.Single().Id == legacy.Id &&
+    await BalanceCalculator.GetAsync(db, foreign.Id) == balanceBeforeEdit + 100m &&
+    await db.Settlements.CountAsync(x => x.OperationId == receipt2) == 1,
+    "Editing a partially repaid loan updates only its original posting and outstanding principal");
+
+await Reject(() => loanService.UpdateAsync(other.Id, receipt1, lender.Id, foreign.Id, LoanService.ReceivedTypeCode,
+    1001m, date, null, null), "Editing cannot reopen a fully repaid loan by increasing its principal");
+await loanService.UpdateAsync(other.Id, receipt1, lender.Id, foreign.Id, LoanService.ReceivedTypeCode,
+    1000m, date, date.AddMonths(2), "Уточнено основание");
+Check((await db.Operations.SingleAsync(x => x.Id == receipt1)).Note == "Уточнено основание" &&
+    !await cancelling.Handle(new(repayment), default), "A fully repaid loan allows metadata edits and keeps the cancellation lock");
+
+var editableLoan = await loanService.CreateAsync(other.Id, lender.Id, foreign.Id, LoanService.ReceivedTypeCode,
+    100m, date, null, null);
+var originalMovementId = (await db.Settlements.SingleAsync(x => x.OperationId == editableLoan)).Id;
+await loanService.UpdateAsync(other.Id, editableLoan, lender.Id, aedLoanAccount.Id, LoanService.IssuedTypeCode,
+    150m, date.AddDays(1), null, null);
+var movedLoanPosting = await db.Settlements.SingleAsync(x => x.OperationId == editableLoan);
+Check(movedLoanPosting.Id == originalMovementId && movedLoanPosting.AccountId == aedLoanAccount.Id &&
+    movedLoanPosting.Amount == -150m && movedLoanPosting.OccurredAt.Date == date.AddDays(1) &&
+    await BalanceCalculator.GetAsync(db, foreign.Id) == balanceBeforeEdit + 100m,
+    "Before repayment the original posting follows changes to loan direction, currency, account, amount and date");
+
 var newTrade = new organaizer.Pages.Operations.CreateModel(operationDispatcher, db, active)
 {
     Input = new()

@@ -1,4 +1,3 @@
-using System.ComponentModel.DataAnnotations;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.AspNetCore.Mvc.Rendering;
@@ -12,20 +11,9 @@ public sealed class CreateModel(FinanceDbContext db, ActiveCompany active) : Pag
 {
     [BindProperty(SupportsGet = true)] public string? ReturnUrl { get; set; }
     public string ReturnTarget => Url.IsLocalUrl(ReturnUrl) ? ReturnUrl! : "/Operations/Loans";
-    [BindProperty] public InputModel Input { get; set; } = new();
+    [BindProperty] public LoanInput Input { get; set; } = new();
     public List<SelectListItem> Counterparties { get; private set; } = [];
     public List<MoneyAccount> Accounts { get; private set; } = [];
-
-    public sealed class InputModel
-    {
-        [Required] public string TypeCode { get; set; } = LoanService.ReceivedTypeCode;
-        [Required] public Guid CounterpartyId { get; set; }
-        [Required] public Guid AccountId { get; set; }
-        [Range(typeof(decimal), "0.00000001", "9999999999999999")] public decimal Amount { get; set; }
-        public DateTime OccurredAt { get; set; } = DateTime.Today;
-        public DateTime? DueAt { get; set; }
-        [MaxLength(500)] public string? Note { get; set; }
-    }
 
     public async Task<IActionResult> OnGetAsync()
     {

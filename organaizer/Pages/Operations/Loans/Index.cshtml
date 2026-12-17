@@ -5,6 +5,7 @@
     ViewData["Title"] = "Займы A&A";
     var returnUrl = (Request.Path + Request.QueryString).ToString();
     var canCreate = await Permissions.HasAsync(User, AppPermissions.Operations.Create);
+    var canEdit = await Permissions.HasAsync(User, AppPermissions.Operations.Edit);
 }
 
 <div class="d-flex justify-content-between align-items-start mb-4">
@@ -60,6 +61,10 @@
                     <td>@(loan.DueAt?.ToString("dd.MM.yyyy") ?? "—")</td>
                     <td class="text-end text-nowrap">
                         <a asp-page="Repay" asp-route-id="@loan.Id" asp-route-returnUrl="@returnUrl" class="btn btn-sm @(row.Outstanding > 0 && canCreate ? "btn-primary" : "btn-outline-secondary")">@(row.Outstanding > 0 && canCreate ? "Возврат займа" : "История возвратов")</a>
+                        @if (canEdit)
+                        {
+                            <a asp-page="Edit" asp-route-id="@loan.Id" asp-route-returnUrl="@returnUrl" class="btn btn-sm btn-outline-primary">Редактировать</a>
+                        }
                     </td>
                 </tr>
             }
