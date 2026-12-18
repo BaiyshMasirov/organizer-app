@@ -1,19 +1,27 @@
 @page
 @model organaizer.Pages.Balance.HistoryModel
-@{ ViewData["Title"] = "История движений"; }
+@using organaizer.Infrastructure
+@{
+    ViewData["Title"] = "История движений";
+    var returnUrl = (Request.Path + Request.QueryString).ToString();
+    var canViewOperations = await Permissions.HasAsync(User, AppPermissions.Operations.View);
+}
 
 <div class="d-flex flex-wrap align-items-start justify-content-between gap-3 mb-4">
   <div><h1 class="mb-1">История движений</h1><div class="text-secondary">@Model.AccountTitle</div></div>
-  <div class="btn-list"><a asp-page-handler="Export" asp-route-accountId="@Model.AccountId" asp-route-type="@Model.Type" asp-route-from="@Model.From?.ToString("yyyy-MM-dd")" asp-route-to="@Model.To?.ToString("yyyy-MM-dd")" asp-route-currency="@Model.Currency" class="btn btn-outline-success">↓ Выгрузить в Excel</a><a asp-page="/Balance/Index" class="btn btn-outline-secondary">← К балансу</a></div>
+  <div class="btn-list"><a asp-page-handler="Export" asp-route-accountId="@Model.AccountId" asp-route-type="@Model.Type" asp-route-from="@Model.From?.ToString("yyyy-MM-dd")" asp-route-to="@Model.To?.ToString("yyyy-MM-dd")" asp-route-currency="@Model.Currency" asp-route-operationNumber="@Model.OperationNumber" asp-route-amount="@Model.Amount" class="btn btn-outline-success">↓ Выгрузить в Excel</a><a asp-page="/Balance/Index" class="btn btn-outline-secondary">← К балансу</a></div>
 </div>
 
 <form method="get" class="card card-body mb-4">
   @if(Model.AccountId.HasValue){<input type="hidden" asp-for="AccountId" />}
+  @if(!ViewData.ModelState.IsValid){<div asp-validation-summary="All" class="alert alert-danger"></div>}
   <div class="row g-3 align-items-end">
     <div class="col-md-3"><label class="form-label">Тип операции</label><select asp-for="Type" class="form-select"><option value="">Все типы</option>@foreach(var type in Model.Types){<option value="@type">@type</option>}</select></div>
     <div class="col-md-2"><label class="form-label">Дата с</label><input asp-for="From" type="date" class="form-control" /></div>
     <div class="col-md-2"><label class="form-label">Дата по</label><input asp-for="To" type="date" class="form-control" /></div>
     <div class="col-md-2"><label class="form-label">Валюта</label><select asp-for="Currency" class="form-select"><option value="">Все валюты</option>@foreach(var currency in Model.Currencies){<option value="@currency">@currency</option>}</select></div>
+    <div class="col-md-3"><label asp-for="OperationNumber" class="form-label">№ операции</label><input asp-for="OperationNumber" class="form-control" placeholder="Например, 5295" /></div>
+    <div class="col-md-3"><label asp-for="Amount" class="form-label">Сумма движения</label><input asp-for="Amount" class="form-control" placeholder="125 000,50" /></div>
     <div class="col-md-3"><div class="d-flex gap-2"><button class="btn btn-primary flex-fill" type="submit">Показать</button><a asp-page="/Balance/History" asp-route-accountId="@Model.AccountId" class="btn btn-outline-secondary">Сбросить</a></div></div>
   </div>
 </form>
@@ -29,11 +37,29 @@
   </tbody></table></div>
 </div>
 }
+@if(!string.IsNullOrWhiteSpace(Model.Amount) || !string.IsNullOrWhiteSpace(Model.OperationNumber))
+{
+    <div class="text-secondary mb-3">Остатки рассчитаны по всем движениям за выбранный период.</div>
+}
 
 <div class="card">
   <div class="card-header"><div class="card-title">Найдено движений: @Model.Items.Count</div></div>
-  <div class="table-responsive"><table class="table table-vcenter mb-0"><thead><tr><th>Дата</th><th>Счёт</th><th>Тип операции</th><th>Описание</th><th class="text-end">Приход</th><th class="text-end">Расход</th><th>Валюта</th><th class="text-end">Остаток</th></tr></thead><tbody>
-  @foreach(var x in Model.Items){<tr><td class="text-nowrap">@organaizer.Pages.Balance.HistoryModel.LocalDate(x.OccurredAt)</td><td><strong>@x.Account</strong></td><td><span class="badge bg-azure-lt">@x.Type</span></td><td>@(string.IsNullOrWhiteSpace(x.Description) ? "—" : x.Description)</td><td class="text-end fw-semibold text-success">@(x.Amount>0?x.Amount.ToString("N2"):"—")</td><td class="text-end fw-semibold text-danger">@(x.Amount<0?Math.Abs(x.Amount).ToString("N2"):"—")</td><td><span class="badge bg-indigo-lt">@x.Currency</span></td><td class="text-end fw-bold @(x.Balance<0?"text-danger":"")">@(x.Balance?.ToString("N2")??"—")</td></tr>}
-  @if(Model.Items.Count==0){<tr><td colspan="8" class="empty-state">По заданным фильтрам движений не найдено</td></tr>}
+  <div class="table-responsive"><table class="table table-vcenter mb-0"><thead><tr><th>№ операции</th><th>Дата</th><th>Счёт</th><th>Тип операции</th><th>Описание</th><th class="text-end">Приход</th><th class="text-end">Расход</th><th>Валюта</th><th class="text-end">Остаток</th></tr></thead><tbody>
+  @foreach(var x in Model.Items){
+      <tr>
+          <td class="text-nowrap">
+              @if (x.OperationNumber.HasValue && x.OperationId.HasValue && canViewOperations)
+              {
+                  <a asp-page="/Operations/Details" asp-route-id="@x.OperationId" asp-route-returnUrl="@returnUrl" class="fw-semibold">@x.OperationNumber</a>
+              }
+              else
+              {
+                  @(x.OperationNumber?.ToString() ?? "—")
+              }
+          </td>
+          <td class="text-nowrap">@organaizer.Pages.Balance.HistoryModel.LocalDate(x.OccurredAt)</td><td><strong>@x.Account</strong></td><td><span class="badge bg-azure-lt">@x.Type</span></td><td>@(string.IsNullOrWhiteSpace(x.Description) ? "—" : x.Description)</td><td class="text-end fw-semibold text-success">@(x.Amount>0?x.Amount.ToString("N2"):"—")</td><td class="text-end fw-semibold text-danger">@(x.Amount<0?Math.Abs(x.Amount).ToString("N2"):"—")</td><td><span class="badge bg-indigo-lt">@x.Currency</span></td><td class="text-end fw-bold @(x.Balance<0?"text-danger":"")">@(x.Balance?.ToString("N2")??"—")</td>
+      </tr>
+  }
+  @if(Model.Items.Count==0){<tr><td colspan="9" class="empty-state">По заданным фильтрам движений не найдено</td></tr>}
   </tbody></table></div>
 </div>

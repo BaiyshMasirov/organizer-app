@@ -173,6 +173,8 @@ using(var historyPackage=new ExcelPackage(new MemoryStream(historyExport.FileCon
     Check(sheet.Cells[detailHeaderRow,6].Text=="Приход" && sheet.Cells[detailHeaderRow,7].Text=="Расход" && sheet.Cells[detailHeaderRow,8].Text=="Валюта","Balance export separates income, expense and currency");
     Check(sheet.Cells[detailHeaderRow+1,2].GetValue<DateTime>().Date==movementDate.Date,"Selected movement date is displayed in balance history export");
     Check(sheet.Cells[detailHeaderRow+1,6].GetValue<decimal>()==500m && sheet.Cells[detailHeaderRow+1,8].Text=="USD","Balance movement remains numeric with a separate currency column");
+    Check(sheet.Cells[detailHeaderRow,10].Text=="№ операции" && sheet.Cells[detailHeaderRow+1,10].Value is null,
+        "Unlinked historical transfers leave the operation number blank in Excel");
 }
 
 var manualDate=new DateTime(2026,9,2);

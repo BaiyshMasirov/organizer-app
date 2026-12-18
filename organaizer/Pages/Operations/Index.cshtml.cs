@@ -21,6 +21,7 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
     public List<TradeOperation> Items { get; private set; } = [];
     public List<Domain.Company> Companies { get; private set; } = [];
     public string? Search { get; private set; }
+    public string? Amount { get; private set; }
     public Guid? CompanyId { get; private set; }
     public string? TypeCode { get; private set; }
     public string? Status { get; private set; }
@@ -33,9 +34,9 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
     public bool ShowLoans { get; private set; }
     public HashSet<Guid> LockedRepaymentIds { get; private set; } = [];
 
-    public async Task OnGetAsync(string? search, Guid? companyId, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1)
+    public async Task OnGetAsync(string? search, Guid? companyId, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1, string? amount = null)
     {
-        SetFilters(search, typeCode, status, from, to, sort);
+        SetFilters(search, typeCode, status, from, to, sort, amount);
         CompanyId = active.RequiredId;
         PageNumber = Math.Max(1, pageNumber);
         Companies = await db.Companies.AsNoTracking().Where(x => x.Id == active.RequiredId).ToListAsync();
@@ -57,11 +58,12 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
                 .Select(x => x.Id).ToListAsync()).ToHashSet();
     }
 
-    public async Task<IActionResult> OnGetExportAsync(string? search, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort)
+    public async Task<IActionResult> OnGetExportAsync(string? search, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, string? amount = null)
     {
-        SetFilters(search, typeCode, status, from, to, sort);
-        var items = await ApplySorting(
-            BuildQuery(Search, TypeCode, Status, From, To).Where(x => x.Status != OperationStatus.Cancelled), Sort)
+        SetFilters(search, typeCode, status, from, to, sort, amount);
+        var query = BuildQuery(Search, TypeCode, Status, From, To);
+        if (!ModelState.IsValid) return BadRequest("Проверьте указанные фильтры.");
+        var items = await ApplySorting(query.Where(x => x.Status != OperationStatus.Cancelled), Sort)
             .ToListAsync();
 
         using var package = new ExcelPackage();
@@ -127,18 +129,18 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
         return File(package.GetAsByteArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", fileName);
     }
 
-    public async Task<IActionResult> OnPostCompleteAsync(Guid id, string? returnUrl, string? search, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1)
+    public async Task<IActionResult> OnPostCompleteAsync(Guid id, string? returnUrl, string? search, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1, string? amount = null)
     {
         if(await db.Operations.AnyAsync(x=>x.Id==id && (x.TypeCode==TransferService.TypeCode ||
             OperationTypes.LoanCodes.Contains(x.TypeCode)))) return BadRequest();
         await dispatcher.Send(new CompleteOperationCommand(id));
         TempData["Message"] = "Операция завершена";
         if (Url.IsLocalUrl(returnUrl)) return LocalRedirect(returnUrl);
-        return RedirectToPage(new { search, typeCode, status, from = from?.ToString("yyyy-MM-dd"), to = to?.ToString("yyyy-MM-dd"), sort, pageNumber });
+        return RedirectToPage(new { search, amount, typeCode, status, from = from?.ToString("yyyy-MM-dd"), to = to?.ToString("yyyy-MM-dd"), sort, pageNumber });
     }
 
     public async Task<IActionResult> OnPostCompleteSelectedAsync(List<Guid>? selectedIds, string? search,
-        Guid? companyId, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1)
+        Guid? companyId, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1, string? amount = null)
     {
         var ids = (selectedIds ?? []).Distinct().Take(PageSize).ToList();
         var operations = ids.Count == 0
@@ -153,11 +155,11 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
         TempData["Message"] = operations.Count > 0
             ? $"Завершено операций: {operations.Count}"
             : "Нет выбранных незавершённых операций";
-        return RedirectToPage(new { search, companyId, typeCode, status,
+        return RedirectToPage(new { search, amount, companyId, typeCode, status,
             from = from?.ToString("yyyy-MM-dd"), to = to?.ToString("yyyy-MM-dd"), sort, pageNumber });
     }
 
-    public async Task<IActionResult> OnPostCancelAsync(Guid id, string? returnUrl, string? search, Guid? companyId, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1)
+    public async Task<IActionResult> OnPostCancelAsync(Guid id, string? returnUrl, string? search, Guid? companyId, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1, string? amount = null)
     {
         if(await db.Operations.AnyAsync(x=>x.Id==id && x.TypeCode==TransferService.TypeCode)) return RedirectToPage("/Operations/Transfers/Details",new { id });
         if (await dispatcher.Send(new CancelOperationCommand(id)))
@@ -167,22 +169,23 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
                 ? LoanService.ClosedLoanCancellationMessage
                 : "Не удалось отменить операцию. Если по займу есть действующие возвраты, сначала отмените их.";
         if (Url.IsLocalUrl(returnUrl)) return LocalRedirect(returnUrl);
-        return RedirectToPage(new { search, companyId, typeCode, status, from = from?.ToString("yyyy-MM-dd"), to = to?.ToString("yyyy-MM-dd"), sort, pageNumber });
+        return RedirectToPage(new { search, amount, companyId, typeCode, status, from = from?.ToString("yyyy-MM-dd"), to = to?.ToString("yyyy-MM-dd"), sort, pageNumber });
     }
 
-    public async Task<IActionResult> OnPostReactivateAsync(Guid id, string? returnUrl, string? search, Guid? companyId, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1)
+    public async Task<IActionResult> OnPostReactivateAsync(Guid id, string? returnUrl, string? search, Guid? companyId, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, int pageNumber = 1, string? amount = null)
     {
         if(await db.Operations.AnyAsync(x=>x.Id==id && x.TypeCode==TransferService.TypeCode)) return BadRequest();
         var restored = await dispatcher.Send(new ReactivateOperationCommand(id));
         if (restored) TempData["Message"] = "Операция восстановлена";
         else TempData["OperationError"] = "Не удалось восстановить операцию. Проверьте состояние займа и остаток долга.";
         if (Url.IsLocalUrl(returnUrl)) return LocalRedirect(returnUrl);
-        return RedirectToPage(new { search, companyId, typeCode, status, from = from?.ToString("yyyy-MM-dd"), to = to?.ToString("yyyy-MM-dd"), sort, pageNumber });
+        return RedirectToPage(new { search, amount, companyId, typeCode, status, from = from?.ToString("yyyy-MM-dd"), to = to?.ToString("yyyy-MM-dd"), sort, pageNumber });
     }
 
-    private void SetFilters(string? search, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort)
+    private void SetFilters(string? search, string? typeCode, string? status, DateTime? from, DateTime? to, string? sort, string? amount)
     {
         Search = search?.Trim();
+        Amount = amount?.Trim();
         TypeCode = typeCode;
         Status = status;
         From = from;
@@ -196,7 +199,7 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
         if (!string.IsNullOrWhiteSpace(search))
         {
             var term = search.ToLowerInvariant();
-            var hasOperationNumber = long.TryParse(term, out var operationNumber);
+            var hasOperationNumber = long.TryParse(term.TrimStart('№').Trim(), out var operationNumber);
             query = query.Where(x =>
                 (hasOperationNumber && x.OperationNumber == operationNumber) ||
                 (x.Counterparty != null && x.Counterparty.Name.ToLower().Contains(term)) ||
@@ -206,6 +209,21 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
                  ((x.SourceAccount!=null && x.SourceAccount.ToLower().Contains(term)) ||
                   (x.DestinationAccount!=null && x.DestinationAccount.ToLower().Contains(term)) ||
                   (x.Note!=null && x.Note.ToLower().Contains(term)))));
+        }
+        if (!string.IsNullOrWhiteSpace(Amount))
+        {
+            if (!AmountSearch.TryParse(Amount, out var range))
+            {
+                ModelState.AddModelError(nameof(Amount), "Укажите сумму, например 125 000,50.");
+                return query.Where(x => false);
+            }
+            var lower = range.Lower;
+            var upper = range.Upper;
+            query = query.Where(x =>
+                (x.SellAmount >= lower && x.SellAmount <= upper) ||
+                (x.BuyAmount >= lower && x.BuyAmount <= upper) ||
+                x.Settlements.Any(s => (s.Amount >= lower && s.Amount <= upper) ||
+                    (s.Amount <= -lower && s.Amount >= -upper)));
         }
         if (!string.IsNullOrWhiteSpace(typeCode)) query = query.Where(x => x.TypeCode == typeCode);
         query = status switch

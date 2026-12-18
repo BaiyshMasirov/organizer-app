@@ -327,6 +327,61 @@ Check(await editTrade.OnPostAsync() is LocalRedirectResult && incomingPayment.Oc
     await db.Settlements.CountAsync(x => x.OperationId == trade.Id) == 2,
     "An unrelated edit preserves the recorded bank date and creates no duplicate movements");
 
+trade.OperationNumber = 910001;
+incomingPayment.Amount = 75.004m;
+var searchDate = receiptDate.AddDays(2);
+db.Settlements.Add(new Settlement
+{
+    Id = Guid.NewGuid(), OperationId = trade.Id, AccountId = tradeUsdt.Id,
+    OccurredAt = TransferService.Instant(searchDate).AddHours(1), Currency = "USDT", Amount = 24.996m
+});
+await db.SaveChangesAsync();
+var numberedHistory = new organaizer.Pages.Balance.HistoryModel(db, active)
+    { AccountId = tradeUsdt.Id, OperationNumber = "№ 910001", From = searchDate, To = searchDate };
+await numberedHistory.OnGetAsync();
+Check(numberedHistory.Items.Count == 2 &&
+    numberedHistory.Items.All(x => x.OperationNumber == trade.OperationNumber && x.OperationId == trade.Id),
+    "Every settlement carries the original permanent operation number");
+numberedHistory.Amount = "75,00";
+await numberedHistory.OnGetAsync();
+Check(numberedHistory.Items.Single().Amount == 75.004m &&
+    numberedHistory.Items.Single().Balance == 100.004m &&
+    numberedHistory.PeriodSummaries.Single().Closing == 125m,
+    "Amount search matches rounded bank amounts without changing running or period balances");
+var numberedExport = (FileContentResult)await numberedHistory.OnGetExportAsync();
+using (var package = new ExcelPackage(new MemoryStream(numberedExport.FileContents)))
+{
+    var sheet = package.Workbook.Worksheets[0];
+    var headerRow = Enumerable.Range(1, sheet.Dimension.Rows).Single(row => sheet.Cells[row, 1].Text == "№ п/п");
+    Check(sheet.Cells[headerRow, 10].Text == "№ операции" &&
+        sheet.Cells[headerRow + 1, 1].GetValue<int>() == 1 &&
+        sheet.Cells[headerRow + 1, 10].GetValue<long>() == trade.OperationNumber &&
+        sheet.Dimension.Rows == headerRow + 1,
+        "Excel keeps the row index and exports the permanent searchable operation number and only matching movements");
+}
+await page.OnGetAsync(null, null, null, null, null, null, null, amount: "75,00");
+Check(page.Items.Single().Id == trade.Id, "Operation amount search also matches partial settlements");
+await page.OnGetAsync("№ 910001", null, null, null, null, null, null, amount: "100.00");
+Check(page.Items.Single().Id == trade.Id, "Amount and exact operation number searches can be combined");
+var amountExport = (FileContentResult)await page.OnGetExportAsync(null, null, null, null, null, null, amount: "75.004");
+using (var package = new ExcelPackage(new MemoryStream(amountExport.FileContents)))
+    Check(package.Workbook.Worksheets[0].Cells[2, 1].GetValue<long>() == trade.OperationNumber &&
+        package.Workbook.Worksheets[0].Dimension.Rows == 2, "Operation export applies the amount filter");
+
+var numberedTransferId = await service.CreateAsync(other.Id, foreign.Id, tradeUsd.Id, 250.50m, searchDate, null, "test");
+var numberedTransfer = await db.Operations.SingleAsync(x => x.Id == numberedTransferId);
+numberedTransfer.OperationNumber = 910002;
+await db.SaveChangesAsync();
+var transferHistory = new organaizer.Pages.Balance.HistoryModel(db, active)
+    { OperationNumber = "910002", Amount = "-250,50", From = searchDate, To = searchDate };
+await transferHistory.OnGetAsync();
+Check(transferHistory.Items.Count == 2 && transferHistory.Items.Sum(x => x.Amount) == 0m &&
+    transferHistory.Items.All(x => x.OperationNumber == 910002 && x.OperationId == numberedTransferId),
+    "Both movements of an internal transfer carry the same permanent number and amount searches use either direction");
+Check(AmountSearch.TryParse("125 000,50", out var russianAmount) && russianAmount.Matches(125000.50m) &&
+    AmountSearch.TryParse("125,000.50", out var englishAmount) && englishAmount.Matches(125000.50m),
+    "Amount search accepts common pasted Russian and Excel decimal formats");
+
 sealed class TestTempDataProvider : ITempDataProvider
 {
     public IDictionary<string, object> LoadTempData(HttpContext context) => new Dictionary<string, object>();
