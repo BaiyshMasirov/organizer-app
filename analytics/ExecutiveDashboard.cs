@@ -32,11 +32,14 @@ public static class ExecutiveDashboard
 
         var companies = await db.Companies.IgnoreQueryFilters().AsNoTracking().OrderBy(x => x.Kind).ToListAsync();
         var operations = await db.Operations.IgnoreQueryFilters().AsNoTracking().Where(x => x.TypeCode != TransferService.TypeCode && x.Status != OperationStatus.Cancelled && x.OccurredAt >= start && x.OccurredAt < end).ToListAsync();
+        var interestEntries = await LoanInterestValuation.ValueAsync(db, operations);
+        operations = operations.Where(x => !OperationTypes.IsLoan(x.TypeCode)).ToList();
         var expenses = await db.Expenses.IgnoreQueryFilters().AsNoTracking().Where(x => x.OccurredAt >= start && x.OccurredAt < end).ToListAsync();
         var results = companies.Select(company =>
         {
-            var profit = operations.Where(x => x.CompanyId == company.Id).Sum(x => x.BaseCurrencyProfit);
-            var expense = expenses.Where(x => x.CompanyId == company.Id).Sum(x => x.BaseCurrencyAmount);
+            var interest = LoanInterestValuation.Summarize(interestEntries.Where(x => x.Payment.CompanyId == company.Id));
+            var profit = operations.Where(x => x.CompanyId == company.Id).Sum(x => x.BaseCurrencyProfit) + interest.Income;
+            var expense = expenses.Where(x => x.CompanyId == company.Id).Sum(x => x.BaseCurrencyAmount) + interest.Expenses;
             return new CompanyResult(company.Name, profit, expense, profit - expense);
         }).ToList();
 
@@ -73,8 +76,15 @@ public static class ExecutiveDashboard
             .Replace("__PROFIT__", N(results.Sum(x => x.Profit))).Replace("__EXPENSES__", N(results.Sum(x => x.Expenses))).Replace("__NET__", N(results.Sum(x => x.Net))).Replace("__NET_CLASS__", results.Sum(x => x.Net) < 0 ? "neg" : "pos")
             .Replace("__COMPANY_ROWS__", companyRows.ToString()).Replace("__AA_ROWS__", aaRows.ToString()).Replace("__ORIENT_ROWS__", orientRows.ToString()).Replace("__BALANCE_ROWS__", balanceRows.ToString())
             .Replace("__COMPANY_LABELS__", companyLabels).Replace("__COMPANY_VALUES__", companyValues).Replace("__ORIENT_LABELS__", orientLabels).Replace("__ORIENT_VALUES__", orientValues);
+        var loanInterest = LoanInterestValuation.Summarize(interestEntries);
+        if (loanInterest.Income != 0 || loanInterest.Expenses != 0 || loanInterest.MissingRates > 0)
+            html = html.Replace("<div class=charts>", LoanInterestHtml(loanInterest, N) + "<div class=charts>");
         return Results.Content(html, "text/html");
     }
+
+    internal static string LoanInterestHtml(LoanInterestValuation.Totals interest, Func<decimal, string> format) =>
+        $"<div class=card style=padding:17px>Проценты по займам: доход {format(interest.Income)} USD · расход {format(interest.Expenses)} USD." +
+        (interest.MissingRates > 0 ? $"<p class=neg>Не найден курс к USD для {interest.MissingRates} возвратов займа.</p>" : "") + "</div>";
 
     private static async Task<bool> HasAccessAsync(FinanceDbContext db, string? userId)
     {

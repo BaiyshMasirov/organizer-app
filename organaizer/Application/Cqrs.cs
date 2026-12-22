@@ -203,7 +203,8 @@ public sealed class AddSettlementHandler(FinanceDbContext db) : ICommandHandler<
 public sealed record DashboardQuery(Guid? CompanyId, DateTimeOffset From, DateTimeOffset To) : IQuery<DashboardDto>;
 public sealed record BalanceDto(string Account, string Currency, decimal Balance);
 public sealed record OpenOperationDto(Guid Id, DateTimeOffset Date, string Type, string Counterparty, string Debt);
-public sealed record DashboardDto(decimal TradingProfit, decimal Expenses, decimal NetProfit, List<BalanceDto> Balances, List<OpenOperationDto> OpenOperations);
+public sealed record DashboardDto(decimal TradingProfit, decimal Expenses, decimal NetProfit, List<BalanceDto> Balances, List<OpenOperationDto> OpenOperations,
+    LoanInterestValuation.Totals LoanInterest);
 
 public sealed class DashboardHandler(FinanceDbContext db) : IQueryHandler<DashboardQuery, DashboardDto>
 {
@@ -217,6 +218,7 @@ public sealed class DashboardHandler(FinanceDbContext db) : IQueryHandler<Dashbo
         if (q.CompanyId is { } id) { ops=ops.Where(x=>x.CompanyId==id); expenses=expenses.Where(x=>x.CompanyId==id); accounts=accounts.Where(x=>x.CompanyId==id); }
         var profit = await ops.SumAsync(x => x.BaseCurrencyProfit, ct);
         var expense = 0m;
+        var loanInterest = LoanInterestValuation.Empty;
         foreach (var item in await expenses.ToListAsync(ct))
             expense += await ExpenseValuation.ResolveAsync(db, item, ct);
         if (await db.Companies.AnyAsync(x => x.Kind == CompanyKind.LiquidityProvider &&
@@ -225,13 +227,14 @@ public sealed class DashboardHandler(FinanceDbContext db) : IQueryHandler<Dashbo
             var report = await new MonthlyReportHandler(db).Handle(new(q.CompanyId, q.From, q.To), ct);
             profit = report.Profit;
             expense = report.Expenses;
+            loanInterest = report.LoanInterest;
         }
         var accountRows = await accounts.ToListAsync(ct);
         var accountBalances = await BalanceCalculator.GetManyAsync(db,accountRows,ct);
         var balances = accountRows.Select(a => new BalanceDto(a.Name,a.Currency,accountBalances[a.Id])).ToList();
         var open = await ops.Include(x=>x.Counterparty).Where(x=>x.Status!=OperationStatus.Settled && x.Status!=OperationStatus.Cancelled)
             .OrderByDescending(x=>x.OccurredAt).Take(12).Select(x=>new OpenOperationDto(x.Id,x.OccurredAt,x.TypeCode,x.Counterparty!=null?x.Counterparty.Name:"—",$"{x.SellAmount} {x.SellCurrency} ↔ {x.BuyAmount} {x.BuyCurrency}")).ToListAsync(ct);
-        return new DashboardDto(profit,expense,profit-expense,balances,open);
+        return new DashboardDto(profit,expense,profit-expense,balances,open,loanInterest);
     }
 }
 
@@ -239,7 +242,8 @@ public sealed record MonthlyReportQuery(Guid? CompanyId, DateTimeOffset From, Da
 public sealed record OperationSummaryDto(string TypeCode, int Count, decimal SellAmount, string SellCurrency, decimal BuyAmount, string BuyCurrency, decimal Profit, decimal Expenses);
 public sealed record CurrencyFlowDto(string Currency, decimal Incoming, decimal Outgoing, decimal Net, decimal ProfitUsd);
 public sealed record BalanceSnapshotDto(string Currency,decimal Opening,decimal Closing,decimal OpeningUsdt,decimal ClosingUsdt);
-public sealed record MonthlyReportDto(decimal Profit, decimal Expenses, decimal NetProfit, List<OperationSummaryDto> Operations, List<CurrencyFlowDto> Flows,List<BalanceSnapshotDto> Balances);
+public sealed record MonthlyReportDto(decimal Profit, decimal Expenses, decimal NetProfit, List<OperationSummaryDto> Operations, List<CurrencyFlowDto> Flows,List<BalanceSnapshotDto> Balances,
+    LoanInterestValuation.Totals LoanInterest);
 
 public sealed class MonthlyReportHandler(FinanceDbContext db) : IQueryHandler<MonthlyReportQuery, MonthlyReportDto>
 {
@@ -250,6 +254,8 @@ public sealed class MonthlyReportHandler(FinanceDbContext db) : IQueryHandler<Mo
         if (q.CompanyId is { } companyId) { operations=operations.Where(x=>x.CompanyId==companyId); expenses=expenses.Where(x=>x.CompanyId==companyId); }
         var balanceRows = await operations.ToListAsync(ct);
         var rows = balanceRows.Where(x => !OperationTypes.IsBalanceOnly(x.TypeCode)).ToList();
+        var interestEntries = await LoanInterestValuation.ValueAsync(db, balanceRows, ct);
+        var loanInterest = LoanInterestValuation.Summarize(interestEntries);
         var expenseRows = await expenses.ToListAsync(ct);
         var companyKinds = await db.Companies.AsNoTracking().ToDictionaryAsync(x=>x.Id,x=>x.Kind,ct);
         var rateRows=await db.ExchangeRates.AsNoTracking().Where(x=>x.EffectiveAt<q.To&&x.RateToUsd>0&&x.RateToUsd<2).OrderBy(x=>x.EffectiveAt).ThenBy(x=>x.SourceOrder).ThenBy(x=>x.ImportKey==null?1:0).ToListAsync(ct);
@@ -262,12 +268,28 @@ public sealed class MonthlyReportHandler(FinanceDbContext db) : IQueryHandler<Mo
             : InUsd(x.BuyAmount,x.BuyCurrency)-InUsd(x.SellAmount,x.SellCurrency);
         var summaries = rows.GroupBy(x=>new{x.TypeCode,x.SellCurrency,x.BuyCurrency}).Select(g=>new OperationSummaryDto(g.Key.TypeCode,g.Count(),g.Sum(x=>x.SellAmount),g.Key.SellCurrency,g.Sum(x=>x.BuyAmount),g.Key.BuyCurrency,g.Sum(OperationProfit),g.Where(x=>companyKinds.GetValueOrDefault(x.CompanyId)==CompanyKind.LiquidityProvider).Sum(x=>InUsd(x.FeeAmount,x.FeeCurrency)))).OrderByDescending(x=>x.Count).ToList();
         var lpRows=rows.Where(x=>companyKinds.GetValueOrDefault(x.CompanyId)==CompanyKind.LiquidityProvider).ToList();
-        var currencies = rows.SelectMany(x=>new[]{x.SellCurrency,x.BuyCurrency}).Concat(lpRows.Select(x=>x.FeeCurrency)).Concat(expenseRows.Select(x=>x.Currency)).Distinct().OrderBy(x=>x);
+        var currencies = rows.SelectMany(x=>new[]{x.SellCurrency,x.BuyCurrency}).Concat(lpRows.Select(x=>x.FeeCurrency))
+            .Concat(expenseRows.Select(x=>x.Currency))
+            .Concat(interestEntries.Select(x => x.IsIncome ? x.Payment.BuyCurrency : x.Payment.SellCurrency))
+            .Distinct().OrderBy(x=>x);
         var expensePeriods = await db.MonthlyExpenseTotals.AsNoTracking()
             .Where(x => x.Period >= q.From && x.Period < q.To).Select(x => x.Period).ToListAsync(ct);
         var expenseMonths = expensePeriods.Select(x => (x.Year, x.Month)).ToHashSet();
         var flowFees = lpRows.Where(x => x.ImportKey == null || !expenseMonths.Contains((x.OccurredAt.Year,x.OccurredAt.Month))).ToList();
-        var flows = currencies.Select(currency => { var incoming=rows.Where(x=>x.BuyCurrency==currency).Sum(x=>x.BuyAmount); var outgoing=rows.Where(x=>x.SellCurrency==currency).Sum(x=>x.SellAmount)+flowFees.Where(x=>x.FeeCurrency==currency).Sum(x=>x.FeeAmount)+expenseRows.Where(x=>x.Currency==currency).Sum(x=>x.Amount); var net=incoming-outgoing; return new CurrencyFlowDto(currency,incoming,outgoing,net,InUsd(net,currency)); }).ToList();
+        var flows = currencies.Select(currency =>
+        {
+            var incoming = rows.Where(x => x.BuyCurrency == currency).Sum(x => x.BuyAmount);
+            var outgoing = rows.Where(x => x.SellCurrency == currency).Sum(x => x.SellAmount) +
+                flowFees.Where(x => x.FeeCurrency == currency).Sum(x => x.FeeAmount) +
+                expenseRows.Where(x => x.Currency == currency).Sum(x => x.Amount);
+            var profitUsd = InUsd(incoming - outgoing, currency);
+            var received = interestEntries.Where(x => x.IsIncome && x.Payment.BuyCurrency == currency).ToList();
+            var paid = interestEntries.Where(x => !x.IsIncome && x.Payment.SellCurrency == currency).ToList();
+            incoming += received.Sum(x => x.Payment.LoanInterestAmount);
+            outgoing += paid.Sum(x => x.Payment.LoanInterestAmount);
+            profitUsd += received.Sum(x => x.UsdAmount ?? 0m) - paid.Sum(x => x.UsdAmount ?? 0m);
+            return new CurrencyFlowDto(currency, incoming, outgoing, incoming - outgoing, profitUsd);
+        }).ToList();
         // В Excel месячный блок расходов уже включает банковские комиссии операций.
         // Комиссии строк используем только как резерв для периодов без отдельного блока расходов.
         var selectedKinds=q.CompanyId is { } id
@@ -314,7 +336,9 @@ public sealed class MonthlyReportHandler(FinanceDbContext db) : IQueryHandler<Mo
                 }
             }
         }
-        return new MonthlyReportDto(profit,expense,profit-expense,summaries,flows,balances);
+        profit += loanInterest.Income;
+        expense += loanInterest.Expenses;
+        return new MonthlyReportDto(profit,expense,profit-expense,summaries,flows,balances,loanInterest);
     }
 
 }

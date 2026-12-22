@@ -19,6 +19,9 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
     public static DateTimeOffset DisplayDate(TradeOperation item) => item.TypeCode==TransferService.TypeCode ? item.OccurredAt.ToOffset(TimeSpan.FromHours(5)) : item.OccurredAt;
 
     public List<TradeOperation> Items { get; private set; } = [];
+    public Dictionary<Guid, decimal?> LoanIncomeUsd { get; private set; } = [];
+    public decimal? DisplayProfit(TradeOperation operation) =>
+        LoanIncomeUsd.TryGetValue(operation.Id, out var income) ? income : operation.BaseCurrencyProfit;
     public List<Domain.Company> Companies { get; private set; } = [];
     public string? Search { get; private set; }
     public string? Amount { get; private set; }
@@ -50,6 +53,8 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
             .Skip((PageNumber - 1) * PageSize)
             .Take(PageSize)
             .ToListAsync();
+        LoanIncomeUsd = (await LoanInterestValuation.ValueAsync(db, Items))
+            .Where(x => x.IsIncome).ToDictionary(x => x.Payment.Id, x => x.UsdAmount);
         var repaymentIds = Items.Where(x => x.LoanId.HasValue && x.Status == OperationStatus.Settled)
             .Select(x => x.Id).ToArray();
         LockedRepaymentIds = repaymentIds.Length == 0
@@ -65,6 +70,8 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
         if (!ModelState.IsValid) return BadRequest("Проверьте указанные фильтры.");
         var items = await ApplySorting(query.Where(x => x.Status != OperationStatus.Cancelled), Sort)
             .ToListAsync();
+        LoanIncomeUsd = (await LoanInterestValuation.ValueAsync(db, items))
+            .Where(x => x.IsIncome).ToDictionary(x => x.Payment.Id, x => x.UsdAmount);
 
         using var package = new ExcelPackage();
         var sheet = package.Workbook.Worksheets.Add("Операции");
@@ -93,7 +100,11 @@ public sealed class IndexModel(FinanceDbContext db, Dispatcher dispatcher, Activ
             sheet.Cells[row, 9].Value = operation.DestinationAccount ?? "—";
             var rate = transfer ? null : OperationTypes.CanonicalRate(operation.TypeCode, operation.SellCurrency, operation.SellAmount, operation.BuyCurrency, operation.BuyAmount);
             sheet.Cells[row, 10].Value = rate.HasValue ? $"{rate.Value:N8} {OperationTypes.RateLabel(operation.TypeCode)}" : "—";
-            if(!transfer) { SetNumberCell(sheet.Cells[row, 11], operation.BaseCurrencyProfit);sheet.Cells[row, 12].Value = "USD"; }
+            if (!transfer)
+            {
+                if (DisplayProfit(operation) is decimal profit) SetNumberCell(sheet.Cells[row, 11], profit);
+                sheet.Cells[row, 12].Value = "USD";
+            }
         }
 
         using (var header = sheet.Cells[1, 1, 1, headers.Length])

@@ -189,6 +189,7 @@ Check(aedHistory.Items.Count == 1 && aedHistory.PeriodSummaries.Single().Income 
 var reportWithIssuedLoan = await new MonthlyReportHandler(db).Handle(new(other.Id, from, to.AddDays(5)), default);
 Check(reportWithIssuedLoan.Operations.All(x => !OperationTypes.IsLoan(x.TypeCode)),
     "Loan issue and cross-currency repayment are outside trading turnover");
+Check(reportWithIssuedLoan.LoanInterest.MissingRates == 1, "An unvalued foreign-currency interest payment is flagged");
 await loanPage.OnGetAsync();
 Check(loanPage.Loans.All(x => x.Loan.Id != issued), "Fully repaid loans leave the open list");
 loanPage.State = "all";
@@ -381,6 +382,49 @@ Check(transferHistory.Items.Count == 2 && transferHistory.Items.Sum(x => x.Amoun
 Check(AmountSearch.TryParse("125 000,50", out var russianAmount) && russianAmount.Matches(125000.50m) &&
     AmountSearch.TryParse("125,000.50", out var englishAmount) && englishAmount.Matches(125000.50m),
     "Amount search accepts common pasted Russian and Excel decimal formats");
+
+var interestDate = new DateTime(2026, 11, 3);
+var interestFrom = new DateTimeOffset(interestDate, TimeSpan.Zero);
+db.ExchangeRates.AddRange(
+    new ExchangeRate { Id = Guid.NewGuid(), Currency = "AED", EffectiveAt = interestFrom, RateToUsd = 0.25m },
+    new ExchangeRate { Id = Guid.NewGuid(), Currency = "AED", EffectiveAt = interestFrom.AddDays(1), RateToUsd = 0.27m });
+await db.SaveChangesAsync();
+var borrowed = await loanService.CreateAsync(other.Id, lender.Id, aedLoanAccount.Id, LoanService.ReceivedTypeCode,
+    1000m, interestDate.AddDays(-2), null, null);
+var interestExpense = Guid.NewGuid();
+var aedBeforeInterest = await BalanceCalculator.GetAsync(db, aedLoanAccount.Id);
+var expensesBeforeInterest = await db.Expenses.CountAsync();
+await loanService.RepayAsync(other.Id, borrowed, interestExpense, aedLoanAccount.Id, interestDate,
+    "AED", 100m, 20m, null, null);
+var interestReport = await new MonthlyReportHandler(db).Handle(new(other.Id, interestFrom, interestFrom.AddDays(1)), default);
+Check(interestReport.LoanInterest.Income == 46316.35m && interestReport.LoanInterest.Expenses == 5m &&
+    interestReport.Profit == 46316.35m && interestReport.Expenses == 5m && interestReport.NetProfit == 46311.35m,
+    "Loan interest income and expenses are included in profit on the actual repayment date");
+Check(interestReport.Operations.Count == 0 &&
+    interestReport.Flows.Single(x => x.Currency == "AED").Incoming == 185265.4m &&
+    interestReport.Flows.Single(x => x.Currency == "AED").Outgoing == 20m &&
+    interestReport.Flows.Single(x => x.Currency == "AED").ProfitUsd == 46311.35m,
+    "Financial currency flows include interest only, preserving trade counts and principal exclusion");
+await page.OnGetAsync(null, null, LoanService.RepaymentReceivedTypeCode, null, interestDate, interestDate, null);
+Check(page.Items.Single().Id == incoming && page.DisplayProfit(page.Items.Single()) == 46316.35m,
+    "The operations list shows received loan interest as profit in USD");
+var interestExport = (FileContentResult)await page.OnGetExportAsync(null, LoanService.RepaymentReceivedTypeCode, null, interestDate, interestDate, null);
+using (var package = new ExcelPackage(new MemoryStream(interestExport.FileContents)))
+    Check(package.Workbook.Worksheets[0].Cells[2, 11].GetValue<decimal>() == 46316.35m,
+        "The operations workbook shows received interest in the profit column");
+var interestDashboard = await new DashboardHandler(db).Handle(new(other.Id, interestFrom, interestFrom.AddDays(1)), default);
+Check(interestDashboard.TradingProfit == interestReport.Profit && interestDashboard.Expenses == interestReport.Expenses &&
+    interestDashboard.NetProfit == interestReport.NetProfit, "The main dashboard includes loan interest income and expenses");
+var loanExpenseList = new organaizer.Pages.Expenses.IndexModel(db);
+await loanExpenseList.OnGetAsync(other.Id, 2026, 11, "Проценты по займу");
+Check(loanExpenseList.Items.Single().Id == interestExpense && loanExpenseList.Items.Single().IsLoanInterest &&
+    loanExpenseList.UsdAmounts[interestExpense] == 5m && await db.Expenses.CountAsync() == expensesBeforeInterest &&
+    await BalanceCalculator.GetAsync(db, aedLoanAccount.Id) == aedBeforeInterest - 120m,
+    "Paid interest appears in the expense list with no duplicate expense document or bank movement");
+Check(await cancelling.Handle(new(interestExpense), default), "A repayment of an open loan can still be cancelled");
+var cancelledInterestReport = await new MonthlyReportHandler(db).Handle(new(other.Id, interestFrom, interestFrom.AddDays(1)), default);
+Check(cancelledInterestReport.LoanInterest.Expenses == 0m && cancelledInterestReport.Expenses == 0m,
+    "Cancelled repayments do not contribute loan interest to the financial result");
 
 sealed class TestTempDataProvider : ITempDataProvider
 {

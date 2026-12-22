@@ -14,6 +14,7 @@ public sealed class DetailsModel(FinanceDbContext db, Dispatcher dispatcher) : P
     public TradeOperation Operation { get; private set; } = null!;
     public Domain.Company Company { get; private set; } = null!;
     public bool IsRepaymentCancellationLocked { get; private set; }
+    public LoanInterestValuation.Entry? LoanInterest { get; private set; }
 
     public async Task<IActionResult> OnGetAsync(Guid id)
     {
@@ -25,6 +26,7 @@ public sealed class DetailsModel(FinanceDbContext db, Dispatcher dispatcher) : P
             return RedirectToPage("/Operations/Transfers/Details", new { id, returnUrl = ReturnUrl });
         Operation = operation;
         Company = await db.Companies.AsNoTracking().SingleAsync(x => x.Id == operation.CompanyId);
+        LoanInterest = (await LoanInterestValuation.ValueAsync(db, [operation])).SingleOrDefault();
         IsRepaymentCancellationLocked = operation.LoanId.HasValue &&
             await LoanService.LockedRepayments(db).AnyAsync(x => x.Id == id);
         return Page();
